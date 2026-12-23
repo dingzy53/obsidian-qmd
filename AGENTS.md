@@ -59,6 +59,9 @@ These were established by testing against qmd 2.8.3 and Obsidian 1.13.7 (Flatpak
 - The server logs every request; its pipes must be drained or it eventually blocks.
 - The plugin never adopts a server it did not start. A busy port means "try the next one".
 - After the launcher exits, the real server still needs a moment to close; `stop()` waits until the port is free.
+- `QmdServer` runs its operations one at a time in a queue. Only the SIGINT skips the queue: `interrupt()` sends it at once, so it also goes out on unload and quit. `doStop()`, `doStart()` and a `whileStopped()` job must never await a public method of the server, or the queue waits for itself.
+- `wanted` is what was last asked for; `generation` cancels starts that something newer has overtaken. After every `await` in a launch, compare the generation. A child that was still being spawned during a `stop()` has to be stopped by the launch itself. When the launcher dies alone, `onExit()` kills the rest of its group.
+- Unload is final. `QmdServer.dispose()`, `QmdIndexer.abort()` and `QmdRunner.dispose()` cannot be undone, and only `onunload` calls the last two. Code that waits for a `spawn()` must check afterwards whether it was stopped meanwhile.
 
 **Results and queries**
 - REST returns `file: "qmd://<collection>/<url-encoded path>"`; the CLI returns it unencoded. Do not use `--full-path` (it emits `./`-relative paths when cwd is the vault). Stored paths are verbatim relative to the collection root; a relative collection `path` resolves against the folder containing `.qmd`.
@@ -83,7 +86,7 @@ These were established by testing against qmd 2.8.3 and Obsidian 1.13.7 (Flatpak
 - Rules are fast-glob patterns relative to the collection root. They must be escaped: `Archive (old)/**` silently matches nothing, `Archive \(old\)/**` works. `folderPattern()` mirrors `fg.escapePath`. A rule that is not exactly one literal folder plus `/**` is shown as an "other rule" and never rewritten.
 - A malformed `index.yml` makes every qmd command fail, so a write is refused unless parsing the result shows that only that `ignore` list changed.
 - Excluding is a soft removal: the notes leave keyword and vector results and count as `removed`, but their text and vectors stay in `index.sqlite`. Vector search takes `limit * 3` nearest chunks before it filters on active documents, so leftover vectors thin out results until `qmd cleanup`. Including a folder before a purge needs no embedding; after a purge the notes are embedded again.
-- `qmd cleanup` also clears the LLM cache and ends with VACUUM, so `purge()` stops the server first. It is manual by the user's choice.
+- `qmd cleanup` also clears the LLM cache and ends with VACUUM, so `purge()` runs it inside `server.whileStopped()`, and no start or restart can bring the server up meanwhile. It is manual by the user's choice.
 - `qmd status` prints `Orphaned: N embedding chunks (P%) — …` only when N > 0.
 
 **Directory and settings**
@@ -103,7 +106,7 @@ These were established by testing against qmd 2.8.3 and Obsidian 1.13.7 (Flatpak
 ## 4. Workflow
 
 - `npm run build` — type-check (`tsc --noEmit`) and bundle.
-- `npm run lint`, `npm test` — eslint with `eslint-plugin-obsidianmd` recommended, the rule set the community-plugin review runs (keep it at 0 errors and 0 warnings; no `eslint-disable` comments, the review rejects them); vitest for the pure query/snippet helpers (`obsidian` is stubbed in `test/obsidian-stub.ts`).
+- `npm run lint`, `npm test` — eslint with `eslint-plugin-obsidianmd` recommended, the rule set the community-plugin review runs (keep it at 0 errors and 0 warnings; no `eslint-disable` comments, the review rejects them); vitest for the query/snippet helpers and the process lifecycle (`obsidian` is stubbed in `test/obsidian-stub.ts`, qmd processes in `test/fake-qmd.ts`; tests never start the real qmd or use port 8421).
 - `npm run deploy` — build and copy into the vault (`QMD_PLUGIN_DIR` sets the target).
 - Reload in the running app: `obsidian plugin:reload id=qmd-vault-search`. Inspect with `obsidian eval code="app.plugins.plugins['qmd-vault-search']…"`, `obsidian dev:errors`, `obsidian dev:screenshot path=<file under $HOME>` (the sandbox has its own `/tmp`).
 - After any change to process handling, check that exactly one `qmd.js mcp --http` process exists after a reload, a restart and a disable.

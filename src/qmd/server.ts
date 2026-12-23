@@ -90,8 +90,13 @@ export class QmdServer {
 	readonly log: string[] = [];
 
 	private child: ChildProcess | null = null;
+	/** Whether the server should be on: what the last start(), restart() or stop() asked for. */
 	private wanted = false;
-	private launching: Promise<void> | null = null;
+	/** Raised by whatever overtakes a start; an older start then does nothing more. */
+	private generation = 0;
+	private disposed = false;
+	/** Server operations run one at a time. They must not await the public methods, which queue here. */
+	private queue: Promise<void> = Promise.resolve();
 	private autoRestarts = 0;
 	private readySince = 0;
 	private restartTimer: number | null = null;
@@ -119,43 +124,101 @@ export class QmdServer {
 		if (this.log.length > LOG_LINES) this.log.splice(0, this.log.length - LOG_LINES);
 	}
 
+	private enqueue(op: () => Promise<void>): Promise<void> {
+		const next = this.queue.then(op);
+		this.queue = next.catch(() => undefined);
+		return next;
+	}
+
+	private usable(): boolean {
+		return !this.disposed && this.getSettings().serverEnabled && !this.runner.problem;
+	}
+
 	async start(): Promise<void> {
-		if (!this.getSettings().serverEnabled || this.runner.problem) return;
+		if (!this.usable()) return;
 		this.wanted = true;
-		if (this.state === 'ready') return;
-		this.launching ??= this.launch().finally(() => {
-			this.launching = null;
-		});
-		return this.launching;
+		const generation = this.generation;
+		return this.enqueue(() => this.doStart(generation));
 	}
 
 	async stop(): Promise<void> {
 		this.wanted = false;
-		if (this.restartTimer !== null) window.clearTimeout(this.restartTimer);
-		this.restartTimer = null;
+		const child = this.interrupt();
+		return this.enqueue(() => this.doStop(child));
+	}
+
+	async restart(): Promise<void> {
+		this.wanted = this.usable();
+		this.autoRestarts = 0;
+		return this.whileStopped(() => Promise.resolve());
+	}
+
+	/** Run a job with the server off, then start it again unless it was off or has been stopped meanwhile. */
+	async whileStopped(job: () => Promise<void>): Promise<void> {
+		const child = this.interrupt();
+		const generation = this.generation;
+		return this.enqueue(async () => {
+			await this.doStop(child);
+			try {
+				await job();
+			} finally {
+				await this.doStart(generation);
+			}
+		});
+	}
+
+	/** Stop for good (plugin unload, Obsidian quit). The signal is sent before this returns. */
+	dispose(): Promise<void> {
+		this.disposed = true;
+		return this.stop();
+	}
+
+	/**
+	 * End the current server, launch or pending restart at once, without waiting for the queue.
+	 * Returns the signalled process: the queued doStop() has to see it through.
+	 */
+	private interrupt(): ChildProcess | null {
+		this.generation++;
+		this.clearRestart();
 		const child = this.child;
 		this.child = null;
-		if (child) {
-			const exited = new Promise<void>((resolve) => {
-				if (!alive(child)) resolve();
-				else child.once('exit', () => resolve());
-			});
-			this.runner.kill(child, 'SIGINT');
-			await Promise.race([exited, sleep(3000)]);
-			this.runner.kill(child, 'SIGKILL');
-		}
-		this.storage?.save(null);
-		await this.launching?.catch(() => undefined);
+		if (child) this.runner.kill(child, 'SIGINT');
+		return child;
+	}
+
+	private clearRestart(): void {
+		if (this.restartTimer !== null) window.clearTimeout(this.restartTimer);
+		this.restartTimer = null;
+	}
+
+	/** Give a process that got SIGINT time to exit, then make sure its whole group is gone. */
+	private async reap(child: ChildProcess): Promise<void> {
+		const exited = new Promise<void>((resolve) => {
+			if (!alive(child)) resolve();
+			else child.once('exit', () => resolve());
+		});
+		await Promise.race([exited, sleep(3000)]);
+		this.runner.kill(child, 'SIGKILL');
+		this.forget(child);
+	}
+
+	/** Clear the record of this process, but not one written by a newer plugin instance or left by an orphan. */
+	private forget(child: ChildProcess): void {
+		if (this.storage?.load()?.pid === child.pid) this.storage?.save(null);
+	}
+
+	private async doStop(child: ChildProcess | null): Promise<void> {
+		if (child) await this.reap(child);
 		// The server closes its database after the launcher has gone; wait until the port
 		// is really free, so a restart never overlaps with (or mistakes) the old process.
 		for (let i = 0; i < 40 && this.port && (await this.healthy(this.port)); i++) await sleep(125);
 		this.setState('stopped');
 	}
 
-	async restart(): Promise<void> {
-		await this.stop();
-		this.autoRestarts = 0;
-		await this.start();
+	private async doStart(generation: number): Promise<void> {
+		if (!this.wanted || generation !== this.generation || !this.usable() || this.state === 'ready') return;
+		this.clearRestart();
+		await this.launch(generation);
 	}
 
 	private async reapOrphanedServer(): Promise<void> {
@@ -179,24 +242,28 @@ export class QmdServer {
 		this.storage?.save(null);
 	}
 
-	private async launch(): Promise<void> {
+	private async launch(generation: number): Promise<void> {
 		this.setState('starting');
 		await this.reapOrphanedServer();
 		const base = this.getSettings().serverPort;
-		for (let port = base; port < base + PORT_ATTEMPTS && this.wanted; port++) {
+		for (let port = base; port < base + PORT_ATTEMPTS; port++) {
 			// Never adopt a server we did not start: it may be serving a different index.
-			if (await this.healthy(port)) {
+			const taken = await this.healthy(port);
+			if (generation !== this.generation) return;
+			if (taken) {
 				this.note(`port ${port} is taken by another server, trying ${port + 1}`);
 				continue;
 			}
-			const outcome = await this.spawnOn(port);
-			if (outcome === 'ready' || outcome === 'stopped') return;
+			const outcome = await this.spawnOn(port, generation);
+			if (generation !== this.generation || outcome === 'ready') return;
 			if (outcome === 'failed') break;
 		}
-		if (this.wanted) this.setState('failed');
+		// Starts queued during this launch share its outcome instead of trying again.
+		this.generation++;
+		this.setState('failed');
 	}
 
-	private async spawnOn(port: number): Promise<'ready' | 'busy' | 'failed' | 'stopped'> {
+	private async spawnOn(port: number, generation: number): Promise<'ready' | 'busy' | 'failed'> {
 		let child: ChildProcess;
 		try {
 			child = await this.runner.spawn(['mcp', '--http', '--port', String(port)], { watchBus: true });
@@ -223,9 +290,10 @@ export class QmdServer {
 		child.on('exit', (code, signal) => this.onExit(child, code, signal));
 
 		const deadline = Date.now() + 30000;
-		while (Date.now() < deadline && alive(child) && this.wanted) {
+		while (Date.now() < deadline && alive(child) && generation === this.generation) {
 			if (await this.healthy(port)) {
-				if (!alive(child)) break; // someone else answered on this port
+				// Someone else answered on this port, or the launch was interrupted meanwhile.
+				if (!alive(child) || generation !== this.generation) break;
 				this.port = port;
 				this.readySince = Date.now();
 				this.setState('ready');
@@ -234,19 +302,23 @@ export class QmdServer {
 			}
 			await sleep(250);
 		}
-		// Also covers stop() racing the spawn above, when it could not see this child yet.
-		this.runner.kill(child, 'SIGKILL');
-		this.storage?.save(null);
-		if (this.child === child) this.child = null;
-		if (!this.wanted) return 'stopped';
+		// Not signalled yet: the launch failed, or it was interrupted while the spawn above was
+		// pending, when interrupt() could not see this child.
+		if (this.child === child) {
+			this.child = null;
+			this.runner.kill(child, 'SIGINT');
+		}
+		await this.reap(child);
 		return portBusy ? 'busy' : 'failed';
 	}
 
 	private onExit(child: ChildProcess, code: number | null, signal: string | null): void {
 		if (this.child !== child) return;
 		this.child = null;
-		this.storage?.save(null);
-		if (this.state !== 'ready' || !this.wanted) return;
+		// The launcher can die alone and leave the real server running with nobody to stop it.
+		this.runner.kill(child, 'SIGKILL');
+		this.forget(child);
+		if (this.state !== 'ready') return;
 
 		this.note(`server exited (${signal ?? code})`);
 		if (Date.now() - this.readySince > 5 * 60 * 1000) this.autoRestarts = 0;

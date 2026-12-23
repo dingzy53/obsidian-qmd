@@ -1,6 +1,8 @@
 # PLAN: server and index lifecycle races, excerpt fences (qmd-vault-search)
 
-> Branch: `fix/server-lifecycle-races` (from `main`) · Date: 2026-12-23 · Status: Planned. Nothing is implemented or tested yet.
+> Branch: `fix/server-lifecycle-races` (from `main`) · Date: 2026-12-23 · Status: Implemented. All local checks and the full `test:e2e` pass (Linux).
+>
+> Also checked in throwaway vaults (Obsidian 1.15.1, plain Linux) with a stand-in qmd: 11 of 11 lifecycle cases pass. The old code fails two: it started a server during a purge, and left one running when disabled right after enabling. Still open: the process counts by hand with the real qmd, above all on Flatpak. Do these before a release.
 >
 > The finished QA audit plan is preserved in git history.
 
@@ -8,12 +10,12 @@
 
 | # | Problem | Severity | Evidence |
 |---|---|---|---|
-| 1 | Disabling the plugin at the wrong moment can leave a qmd process running | Medium | Code reading |
-| 2 | Server operations can overlap: the server can start during a purge, and rarely two can run | Low | Code reading |
-| 3 | A line such as ` ```code``` ` breaks a search excerpt | Low | Code reading; same cause reproduced in three sibling plugins |
+| 1 | Disabling the plugin at the wrong moment can leave a qmd process running | Medium | Reproduced in Obsidian |
+| 2 | Server operations can overlap: the server can start during a purge, and rarely two can run | Low | Purge case reproduced in Obsidian, two servers in unit tests |
+| 3 | A line such as ` ```code``` ` breaks a search excerpt | Low | Reproduced in unit tests |
 | 4 | A failed E2E run is not retried | Low: CI only | Run history |
 
-1 and 2 depend on timing and have not been reproduced. Write the failing tests first.
+1 and 2 depend on timing. Both are now reproduced in unit tests with fake processes (including case B), and the main cases in Obsidian with a stand-in qmd.
 
 ## Findings
 
@@ -73,7 +75,7 @@ Keep `permissions: actions: write`; it already covers reading runs. Keep the tim
 
 **Not changed:** the `check` job in `e2e.yml` crashes with `KeyError: 'abandoned'` on such a run, inside the third-party `alls-green` action. The run is red either way, which is correct.
 
-**Verify:** after merging, start the check by hand (add `workflow_dispatch:` to its triggers) and read its log. The workflow only runs from `main`, so it cannot be fully checked on this branch. Apply the same file to all seven repos so they stay identical.
+**Verify:** after merging, start the check by hand (it now has a `workflow_dispatch` trigger) and read its log. The workflow only runs from `main`, so it cannot be fully checked on this branch. Apply the same file to all seven repos so they stay identical.
 
 ## Fix design
 
@@ -95,9 +97,11 @@ private enqueue(op: () => Promise<void>): Promise<void> {
 - `stop()` first calls `interrupt()`, synchronously, then queues `doStop(child)`.
 - `restart()` calls `interrupt()`, then queues one operation that runs `doStop(child)` and `doStart()` with the new generation.
 - New `whileStopped(job)`: one queued operation that stops the server, runs the job, and starts the server again if it was on. `executePurge` uses it, so a `start()` or `restart()` during the cleanup waits its turn.
-- `interrupt()` increments `generation`, sets `wanted = false`, clears the restart timer, sends SIGINT to the current child **and returns that child**. `onExit` clears `this.child` when the launcher exits, so `doStop()` needs this handle to still send SIGKILL to the process group.
+- `interrupt()` increments `generation`, clears the restart timer, sends SIGINT to the current child **and returns that child**. `onExit` clears `this.child` when the launcher exits, so `doStop()` needs this handle to still send SIGKILL to the process group.
 - A launch in progress then ends within one poll instead of holding the queue for up to 30 seconds.
-- Only `doStart()` sets `wanted = true`.
+- `wanted` is what was last asked for: `start()` and `restart()` set it at once, `stop()` and `dispose()` clear it, `whileStopped()` leaves it alone. (Corrected: with `wanted` set only in `doStart()` and cleared in `interrupt()`, a purge right after a restart would have left the server off for good.)
+- A failed launch also increments `generation`, so starts queued during it share its outcome instead of launching again, as `launching` did.
+- `stop()` clears the saved record only when it belongs to the process it stopped. Otherwise it erased the record of an orphan, or the one a reloaded plugin had just written.
 - `launching` is no longer needed.
 - The automatic restart in `onExit` keeps calling `start()`, and `autoRestarts` keeps its limit.
 
@@ -110,7 +114,8 @@ private enqueue(op: () => Promise<void>): Promise<void> {
   - `run()`, `purge()` and `schedule()` return at once when aborted.
   - `stream()` checks before spawning. After the `await` it checks again, and kills the new child and throws if aborted.
   - `execute()` checks after each job, before `server.restart()` and before saving settings.
-- **Main:** after `await runner.verify()`, `start()` returns if the plugin was unloaded.
+- **Main:** after `await runner.verify()`, `start()` returns if the plugin was unloaded. The same goes for `onload()` after it has read the settings, and for a late `onLayoutReady`. `onunload` also cancels the pending `reconfigure`.
+- **Runner** (found while implementing): `models.stop()` had the same gap before `qmd pull` was spawned, and a deep search in an open modal was not stopped at all. `QmdRunner.dispose()` stops every running `exec()` and refuses later spawns. `exec()` also honours an abort that came while its spawn was pending.
 
 Keep the documented process rules: SIGINT to the group first, never SIGTERM, never `pkill`, never adopt a foreign server.
 
@@ -127,12 +132,12 @@ Add the lookahead `(?!.*`)` after the backtick run in each existing pattern, and
 
 ## Order of work
 
-1. `[ ]` Tests that fail for each unload gap, case A and case B.
-2. `[ ]` A: the queue.
-3. `[ ]` B: final unload.
-4. `[ ]` C: excerpts, with tests.
-5. `[ ]` Update the server and indexer notes in `AGENTS.md`.
-6. `[ ]` CI workflow.
+1. `[x]` Tests that fail for each unload gap, case A and case B.
+2. `[x]` A: the queue.
+3. `[x]` B: final unload.
+4. `[x]` C: excerpts, with tests.
+5. `[x]` Update the server and indexer notes in `AGENTS.md`.
+6. `[x]` CI workflow. Its decisions were tested against simulated runs; check its log after merging.
 
 ## Tests to add
 
