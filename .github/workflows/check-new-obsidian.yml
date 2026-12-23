@@ -4,6 +4,7 @@ name: Check for new Obsidian
 on:
   schedule:
     - cron: '42 13 * * *'
+  workflow_dispatch:
 
 jobs:
   check:
@@ -11,7 +12,7 @@ jobs:
     permissions:
       actions: write
     steps:
-      - name: Check if there is a new Obsidian version
+      - name: Run E2E until it passes for the latest Obsidian version
         uses: actions/github-script@v7
         with:
           script: |
@@ -19,31 +20,34 @@ jobs:
               'https://raw.githubusercontent.com/jesse-r-s-hines/wdio-obsidian-service/HEAD/obsidian-versions.json';
             const versions = await fetch(obsidianVersionsUrl).then((r) => r.json());
             const lastObsidianUpdateTime = new Date(versions.metadata.timestamp);
-
-            const workflowId = process.env.GITHUB_WORKFLOW_REF.match(/.*?\/.*?\/(.*)@.*/)[1];
-            const response = await github.rest.actions.listWorkflowRuns({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              workflow_id: workflowId,
-              status: 'success',
-              per_page: 1,
-            });
-            const lastWorkflowRun = response.data.workflow_runs[0];
-            const lastWorkflowRunTime = new Date(lastWorkflowRun?.created_at ?? 0);
-
-            if (isNaN(lastObsidianUpdateTime.getTime()) || isNaN(lastWorkflowRunTime.getTime())) {
-              throw new Error('Failed to parse Obsidian release timestamps');
+            if (isNaN(lastObsidianUpdateTime.getTime())) {
+              throw new Error('Failed to parse the Obsidian release timestamp');
             }
 
-            const dateDiff = lastWorkflowRunTime.getTime() - lastObsidianUpdateTime.getTime();
-            if (dateDiff < 15 * 60 * 1000) {
-              console.log('New Obsidian version found, triggering E2E tests.');
-              await github.rest.actions.createWorkflowDispatch({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                workflow_id: 'e2e.yml',
-                ref: 'main',
-              });
+            // E2E's own runs decide, so a failed run is tried again the next day.
+            const e2e = {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              workflow_id: 'e2e.yml',
+            };
+            const response = await github.rest.actions.listWorkflowRuns({
+              ...e2e,
+              branch: 'main',
+              per_page: 100,
+            });
+            const testedSince = lastObsidianUpdateTime.getTime() + 15 * 60 * 1000;
+            const runs = response.data.workflow_runs.filter(
+              (run) => new Date(run.created_at).getTime() >= testedSince,
+            );
+
+            const maxAttempts = 3;
+            if (runs.some((run) => run.conclusion === 'success')) {
+              console.log('E2E already passed for the latest Obsidian version.');
+            } else if (runs.some((run) => run.status !== 'completed')) {
+              console.log('An E2E run is still in progress.');
+            } else if (runs.length >= maxAttempts) {
+              console.log(`E2E did not pass in ${runs.length} runs. Not trying again until Obsidian updates.`);
             } else {
-              console.log('No new Obsidian version.');
+              console.log(`Triggering E2E tests (${runs.length} earlier runs did not pass).`);
+              await github.rest.actions.createWorkflowDispatch({ ...e2e, ref: 'main' });
             }
