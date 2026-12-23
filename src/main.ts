@@ -33,12 +33,14 @@ export default class QmdPlugin extends Plugin {
 
 	private statusDot: HTMLElement | null = null;
 	private statusEl: HTMLElement | null = null;
+	private unloaded = false;
 	private reconfigure = debounce(() => void this.applyConfig(), 1000, true);
 	// Several folders changed in a row make one `qmd update`.
 	private reindex = debounce(() => void this.applyExclusions(), 2000, true);
 
 	async onload(): Promise<void> {
 		await this.loadSettings();
+		if (this.unloaded) return;
 
 		const adapter = this.app.vault.adapter;
 		this.vaultPath = adapter instanceof FileSystemAdapter ? adapter.getBasePath() : '';
@@ -148,8 +150,9 @@ export default class QmdPlugin extends Plugin {
 		this.register(this.indexer.onChange(() => this.refreshStatus()));
 		this.refreshStatus();
 
-		this.registerEvent(this.app.workspace.on('quit', () => void this.server.stop()));
+		this.registerEvent(this.app.workspace.on('quit', () => void this.server.dispose()));
 		this.app.workspace.onLayoutReady(() => {
+			if (this.unloaded) return;
 			// `create` also fires for every existing file while the vault loads.
 			this.registerEvent(this.app.vault.on('create', folderChanged));
 			void this.start();
@@ -157,14 +160,19 @@ export default class QmdPlugin extends Plugin {
 	}
 
 	onunload(): void {
+		this.unloaded = true;
+		this.reconfigure.cancel();
 		this.reindex.cancel();
+		if (!this.server) return; // disabled while onload() was still reading the settings
 		this.indexer.abort();
 		this.models.stop();
-		void this.server.stop();
+		void this.server.dispose();
+		this.runner.dispose();
 	}
 
 	private async start(): Promise<void> {
 		await this.runner.verify();
+		if (this.unloaded) return;
 		this.refreshStatus();
 		if (this.runner.problem) new Notice(`qmd: ${this.runner.problem}`, 10000);
 		void this.server.start();

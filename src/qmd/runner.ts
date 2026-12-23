@@ -91,6 +91,12 @@ function versionManagerBins(homedir: string): string[] {
 	return dirs;
 }
 
+function abortError(): Error {
+	const e = new Error('qmd command aborted');
+	e.name = 'AbortError';
+	return e;
+}
+
 function isNotFound(e: unknown): boolean {
 	return (e as NodeJS.ErrnoException | null)?.code === 'ENOENT';
 }
@@ -105,6 +111,9 @@ export class QmdRunner {
 	/** Why the last verify() could not run `qmd status`, if it could not. */
 	checkError: string | null = null;
 	private cachedBinary: string | null = null;
+	private disposed = false;
+	/** One canceller per exec() still running. */
+	private running = new Set<() => void>();
 
 	constructor(private getSettings: () => QmdSettings, private vaultPath: string) {}
 
@@ -127,6 +136,12 @@ export class QmdRunner {
 
 	resetBinary(): void {
 		this.cachedBinary = null;
+	}
+
+	/** Plugin unload: stop every exec() and start no more processes. spawn() callers stop their own. */
+	dispose(): void {
+		this.disposed = true;
+		this.running.forEach((cancel) => cancel());
 	}
 
 	isFlatpak(): boolean {
@@ -248,12 +263,7 @@ export class QmdRunner {
 	 * stays under the same timeout, so it is stopped once its download stalls or it runs too long.
 	 */
 	async exec(args: string[], opts: ExecOptions = {}): Promise<string> {
-		const aborted = () => {
-			const e = new Error('qmd command aborted');
-			e.name = 'AbortError';
-			return e;
-		};
-		if (opts.signal?.aborted) throw aborted();
+		if (opts.signal?.aborted) throw abortError();
 		const child = await this.spawn(args);
 		return new Promise<string>((resolve, reject) => {
 			const out: Buffer[] = [];
@@ -266,6 +276,8 @@ export class QmdRunner {
 				stopped = why;
 				this.kill(child);
 			};
+			const cancel = () => stop(abortError());
+			this.running.add(cancel);
 			const onTimeout = () => {
 				if (opts.keepAlive?.()) timer = window.setTimeout(onTimeout, timeoutMs);
 				else stop(new Error(`qmd ${args[0]} timed out`));
@@ -274,10 +286,11 @@ export class QmdRunner {
 				if (opts.onRelease && opts.keepAlive?.()) {
 					// The timeout still applies, so a released process whose download stalls is stopped.
 					released = true;
+					this.running.delete(cancel);
 					opts.onRelease(child);
-					reject(aborted());
+					reject(abortError());
 				} else {
-					stop(aborted());
+					cancel();
 				}
 			};
 			if (timeoutMs > 0) timer = window.setTimeout(onTimeout, timeoutMs);
@@ -292,6 +305,7 @@ export class QmdRunner {
 
 			const finish = (code: number | null, spawnError?: Error) => {
 				if (timer !== null) window.clearTimeout(timer);
+				this.running.delete(cancel);
 				opts.signal?.removeEventListener('abort', onAbort);
 				if (released) return;
 				if (stopped) return reject(stopped);
@@ -304,12 +318,15 @@ export class QmdRunner {
 			};
 			child.once('error', (e) => finish(null, e));
 			child.once('close', (code) => finish(code));
+			// An abort while the spawn was pending came before the listener above.
+			if (opts.signal?.aborted) onAbort();
 		});
 	}
 
 	/** Start a qmd command and hand back the process. The caller must drain its pipes. */
 	async spawn(args: string[], opts: { watchBus?: boolean } = {}): Promise<ChildProcess> {
 		const { cmd, argv, options } = await this.command(args, opts.watchBus);
+		if (this.disposed) throw abortError();
 		// Outside Flatpak the process leads its own group, so kill() can reach its children.
 		const detached = !this.isFlatpak() && process.platform !== 'win32';
 		return spawn(cmd, argv, { ...options, detached, stdio: ['ignore', 'pipe', 'pipe'] });

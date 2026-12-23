@@ -53,6 +53,7 @@ export class QmdIndexer {
 
 	/** Refresh shortly after launch, then once a day after the configured hour. */
 	schedule(plugin: Plugin): void {
+		if (this.aborted) return;
 		if (this.getSettings().refreshOnLaunch) {
 			this.launchTimer = window.setTimeout(() => void this.run(), LAUNCH_DELAY_MS);
 		}
@@ -73,6 +74,7 @@ export class QmdIndexer {
 
 	/** Single-flight: a second call while a refresh is running joins it. */
 	run(): Promise<void> {
+		if (this.aborted) return Promise.resolve();
 		this.job ??= this.execute().finally(() => {
 			this.job = null;
 		});
@@ -98,6 +100,7 @@ export class QmdIndexer {
 		return this.job;
 	}
 
+	/** Stop for good (plugin unload): kills the running job, and no other starts after it. */
 	abort(): void {
 		this.aborted = true;
 		if (this.launchTimer !== null) window.clearTimeout(this.launchTimer);
@@ -131,24 +134,21 @@ export class QmdIndexer {
 
 	private async executePurge(): Promise<void> {
 		if (this.blocked()) return;
-		const serverWasOn = this.server.state !== 'stopped';
-		try {
-			this.setState('purging');
-			await this.server.stop();
-			await this.stream(['cleanup']);
-			this.search.invalidate();
-			this.message = 'removed notes purged';
-			this.setState('idle');
-		} catch (e) {
-			this.fail(e);
-		} finally {
-			if (serverWasOn && !this.aborted) await this.server.start();
-		}
+		this.setState('purging');
+		await this.server.whileStopped(async () => {
+			try {
+				await this.stream(['cleanup']);
+				this.search.invalidate();
+				this.message = 'removed notes purged';
+				this.setState('idle');
+			} catch (e) {
+				this.fail(e);
+			}
+		});
 	}
 
 	private async execute(): Promise<void> {
 		if (this.blocked()) return;
-		this.aborted = false;
 		try {
 			this.setState('updating');
 			const update = await this.stream(['update']);
@@ -175,6 +175,7 @@ export class QmdIndexer {
 			if (added + updated + removed > 0 || embedded) {
 				this.search.invalidate();
 				if (this.server.state !== 'stopped') await this.server.restart();
+				this.checkAborted();
 			}
 
 			this.getSettings().lastIndexRun = Date.now();
@@ -187,13 +188,20 @@ export class QmdIndexer {
 		}
 	}
 
+	private checkAborted(): void {
+		if (this.aborted) throw new Error('index job aborted');
+	}
+
 	/**
 	 * Run a qmd job to completion. Streaming with no timeout of our own: `qmd embed`
 	 * can take minutes and prints progress the whole time (qmd caps the session itself).
 	 */
 	private async stream(args: string[]): Promise<string> {
+		this.checkAborted();
 		const child = await this.runner.spawn(args);
 		this.child = child;
+		// abort() while the spawn was pending could not see this child.
+		if (this.aborted) this.runner.kill(child);
 		let output = '';
 		const take = (data: Buffer) => {
 			output = (output + data.toString('utf8')).slice(-20000);
@@ -205,6 +213,7 @@ export class QmdIndexer {
 			child.once('close', resolve);
 		});
 		this.child = null;
+		this.checkAborted();
 		const text = stripAnsi(output);
 		if (code !== 0) {
 			const tail = text.trim().split('\n').slice(-3).join(' ').trim();

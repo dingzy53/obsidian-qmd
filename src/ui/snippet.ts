@@ -29,7 +29,8 @@ function findBlocks(lines: string[]): (Block | undefined)[] {
 	for (let i = 0; i < lines.length; i++) {
 		const trimmed = lines[i].trim();
 		if (!inMath) {
-			const mark = /^(`{3,}|~{3,})/.exec(trimmed)?.[1];
+			// A backtick fence has no other backtick on its line: ```code``` is inline code.
+			const mark = /^(`{3,}(?!.*`)|~{3,})/.exec(trimmed)?.[1];
 			if (fence === null && mark) {
 				fence = mark;
 				open = i;
@@ -88,7 +89,7 @@ function tidy(line: string): string {
 		.replace(/%%.*?%%/g, '')
 		.replace(/\s\^[\w-]+\s*$/, '')
 		.replace(/^(\s*)#{1,6}\s+(.*?)\s*#*\s*$/, '$1**$2**')
-		.replace(/^(\s*(?:`{3,}|~{3,})).*$/, '$1');
+		.replace(/^(\s*(?:`{3,}(?!.*`)|~{3,})).*$/, '$1');
 }
 
 /**

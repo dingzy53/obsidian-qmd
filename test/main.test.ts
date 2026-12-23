@@ -1,0 +1,81 @@
+import type { App, PluginManifest } from "obsidian";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import QmdPlugin from "../src/main";
+import type { QmdSettings } from "../src/types";
+import { advance, FakeQmd, setupFakes, teardownFakes } from "./fake-qmd";
+
+let qmd: FakeQmd;
+let plugin: QmdPlugin;
+let schedule: ReturnType<typeof vi.fn>;
+const stops = { runner: vi.fn(), models: vi.fn(), indexer: vi.fn() };
+const verify = vi.fn(() => new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 500)));
+
+beforeEach(() => {
+	qmd = setupFakes();
+	verify.mockClear();
+	Object.values(stops).forEach((stop) => stop.mockClear());
+	plugin = new QmdPlugin({} as App, {} as PluginManifest);
+	schedule = vi.fn();
+});
+afterEach(teardownFakes);
+
+/** The parts onload() builds that starting and stopping processes needs. */
+function loaded(): void {
+	Object.assign(plugin, {
+		runner: Object.assign(qmd, { verify, resetBinary: vi.fn(), dispose: stops.runner }),
+		server: qmd.server(),
+		search: { invalidate: vi.fn() },
+		models: { stop: stops.models },
+		indexer: { schedule, abort: stops.indexer },
+		saveData: () => Promise.resolve(),
+	});
+}
+
+const start = () => (plugin as unknown as { start(): Promise<void> }).start();
+
+describe("QmdPlugin unload", () => {
+	it("starts the server and the schedule when it stays loaded", async () => {
+		loaded();
+		void start();
+		await advance(2000);
+		expect(plugin.server.state).toBe("ready");
+		expect(schedule).toHaveBeenCalledOnce();
+	});
+
+	it("right after enabling, while the index check runs, starts nothing", async () => {
+		loaded();
+		void start();
+		await advance(100);
+		plugin.onunload();
+		await advance(60_000);
+		expect(qmd.children).toHaveLength(0);
+		expect(schedule).not.toHaveBeenCalled();
+	});
+
+	it("stops everything, and signals the server before it returns", async () => {
+		loaded();
+		void start();
+		await advance(2000);
+		plugin.onunload();
+		expect(qmd.children[0].signals).toEqual(["SIGINT"]);
+		for (const stop of Object.values(stops)) expect(stop).toHaveBeenCalledOnce();
+	});
+
+	it("cancels a server restart waiting for changed settings", async () => {
+		loaded();
+		await plugin.saveSettings(true);
+		plugin.onunload();
+		await advance(60_000);
+		expect(verify).not.toHaveBeenCalled();
+	});
+
+	it("while the settings are still being read builds nothing", async () => {
+		let read: (saved: Partial<QmdSettings>) => void = () => undefined;
+		plugin.loadData = () => new Promise((resolve) => (read = resolve));
+		const load = plugin.onload();
+		plugin.onunload();
+		read({});
+		await load;
+		expect(plugin.server).toBeUndefined();
+	});
+});
