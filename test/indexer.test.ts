@@ -50,6 +50,33 @@ async function expectNothingLeft(ran: string[]): Promise<void> {
 }
 
 describe("QmdIndexer refresh", () => {
+	it("keeps a split stdout summary separate from a long stderr progress stream", async () => {
+		const done = indexer.run();
+		await advance(10);
+		const child = qmd.job("update") as FakeChild;
+		child.stdout.emit("data", Buffer.from("Indexed: 2 new, "));
+		child.stderr.emit("data", Buffer.from("indexing files\r".repeat(3000)));
+		child.stdout.emit("data", Buffer.from("4 updated, 9 unchanged, 1 removed\n"));
+		child.stderr.emit("data", Buffer.from("done\r".repeat(5000)));
+		child.finish(0);
+		await advance(SETTLE);
+		await done;
+		expect(indexer.message).toBe("2 new, 4 updated, 1 removed");
+		expect(indexer.takeRemoved()).toBe(1);
+	});
+
+	it.each([["All content hashes already have embeddings.", 1], ["Embedded 0 chunks", 1], ["Embedded 3 chunks", 2]] as const)(
+		"restarts for actual new embeddings only (%s)", async (report, expected) => {
+			void indexer.run();
+			await advance(10);
+			finish("update", "Indexed: 0 new, 0 updated, 3 unchanged, 0 removed\n(3 unique hashes need vectors)");
+			await advance(10);
+			finish("embed", report);
+			await advance(SETTLE);
+			expect(qmd.children.filter((c) => c.isServer)).toHaveLength(expected);
+		}
+	);
+
 	it("updates, embeds, restarts the server and saves", async () => {
 		void indexer.run();
 		await advance(10);

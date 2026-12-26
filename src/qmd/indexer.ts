@@ -1,7 +1,8 @@
 import { ChildProcess } from 'child_process';
 import { Plugin } from 'obsidian';
 import { QmdSettings } from '../types';
-import { QmdRunner, stripAnsi } from './runner';
+import { IndexOutput, type IndexReport } from './index-output';
+import { QmdRunner } from './runner';
 import type { QmdModels } from './models';
 import { QmdSearch } from './search';
 import { QmdServer } from './server';
@@ -153,25 +154,15 @@ export class QmdIndexer {
 		if (this.blocked()) return;
 		try {
 			this.setState('updating');
-			const update = await this.stream(['update']);
-			let added = 0;
-			let updated = 0;
-			let removed = 0;
-			for (const m of update.matchAll(/Indexed:\s*(\d+) new,\s*(\d+) updated,\s*\d+ unchanged,\s*(\d+) removed/g)) {
-				added += Number(m[1]);
-				updated += Number(m[2]);
-				removed += Number(m[3]);
-			}
+			const { added, updated, removed, needsVectors } = await this.stream(['update']);
 			this.removed += removed;
-			const needsVectors = /unique hashes need vectors/.test(update);
 
 			let embedded = false;
 			if (needsVectors && this.getSettings().embedOnRefresh) {
 				this.setState('embedding');
 				const embed = () => this.stream(['embed']);
-				if (this.models) await this.models.withEmbedding(undefined, embed);
-				else await embed();
-				embedded = true;
+				const result = this.models ? await this.models.withEmbedding(undefined, embed) : await embed();
+				embedded = result.embedded > 0;
 			}
 
 			// Restarting makes the server read the new index and lets SQLite fold its
@@ -200,18 +191,16 @@ export class QmdIndexer {
 	 * Run a qmd job to completion. Streaming with no timeout of our own: `qmd embed`
 	 * can take minutes and prints progress the whole time (qmd caps the session itself).
 	 */
-	private async stream(args: string[]): Promise<string> {
+	private async stream(args: string[]): Promise<IndexReport> {
 		this.checkAborted();
 		const child = await this.runner.spawn(args);
 		this.child = child;
 		// abort() while the spawn was pending could not see this child.
 		if (this.aborted) void this.runner.stop(child);
-		let output = '';
-		const take = (data: Buffer) => {
-			output = (output + data.toString('utf8')).slice(-20000);
-		};
-		child.stdout?.on('data', take);
-		child.stderr?.on('data', take);
+		const out = new IndexOutput();
+		const err = new IndexOutput();
+		child.stdout?.on('data', (data: Buffer) => out.write(data));
+		child.stderr?.on('data', (data: Buffer) => err.write(data));
 		let code: number | null;
 		try {
 			code = await new Promise<number | null>((resolve, reject) => {
@@ -222,11 +211,14 @@ export class QmdIndexer {
 			this.child = null;
 		}
 		this.checkAborted();
-		const text = stripAnsi(output);
-		if (code !== 0) {
-			const tail = text.trim().split('\n').slice(-3).join(' ').trim();
-			throw new Error(tail || `qmd ${args[0]} exited with code ${code}`);
-		}
-		return text;
+		const stdout = out.end();
+		const stderr = err.end();
+		if (code !== 0) throw new Error(stderr || stdout || `qmd ${args[0]} exited with code ${code}`);
+		// qmd writes its summaries to stdout. Some launchers redirect those to stderr.
+		return {
+			...(out.hasSummary ? out.report : err.report),
+			needsVectors: out.report.needsVectors || err.report.needsVectors,
+			embedded: out.report.embedded || err.report.embedded,
+		};
 	}
 }
