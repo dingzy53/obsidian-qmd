@@ -264,6 +264,7 @@ export class QmdConfig {
 
 	/** Keep rules pointing at a folder that moved, or its notes would quietly be indexed again. */
 	rename(oldFolder: string, newFolder: string): void {
+		this.reloadIfChanged();
 		const moved = (folder: string) => folder === oldFolder || folder.startsWith(`${oldFolder}/`);
 		if (!this.folders.some(moved)) return;
 		this.edit((collection) =>
@@ -288,10 +289,21 @@ export class QmdConfig {
 			if (JSON.stringify(next) !== JSON.stringify(collection.ignore)) after = editIgnore(after, collection.name, next);
 		}
 		if (after === before) return;
-		// Written beside the file and moved over it, so a qmd job never reads half a config.
-		const temp = `${target}.tmp`;
-		fs.writeFileSync(temp, after, 'utf8');
-		fs.renameSync(temp, target);
+		// Keep the same filesystem and file permissions. A concurrent edit by qmd
+		// or a text editor must not be silently replaced by an older snapshot.
+		const mode = fs.statSync(target).mode & 0o777;
+		const dir = fs.mkdtempSync(path.join(path.dirname(target), '.qmd-edit-'));
+		try {
+			const temp = path.join(dir, 'index.yml');
+			fs.writeFileSync(temp, after, { flag: 'wx', mode });
+			if (process.platform !== 'win32') fs.chmodSync(temp, mode);
+			if (fs.realpathSync(configPath) !== target || fs.readFileSync(target, 'utf8') !== before) {
+				throw new Error('The config changed during this edit. Try again.');
+			}
+			fs.renameSync(temp, target);
+		} finally {
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
 		this.reload();
 	}
 
@@ -300,7 +312,7 @@ export class QmdConfig {
 		const realVault = realPath(this.vaultPath);
 		const realRoot = realPath(root);
 		const relative = path.relative(realRoot, path.join(realVault, folder));
-		if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) return null;
+		if (!relative || relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative)) return null;
 		return relative.split(path.sep).join('/');
 	}
 
@@ -309,7 +321,7 @@ export class QmdConfig {
 		const realVault = realPath(this.vaultPath);
 		const realRoot = realPath(root);
 		const relative = path.relative(realVault, path.join(realRoot, inRoot));
-		if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) return null;
+		if (!relative || relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative)) return null;
 		return relative.split(path.sep).join('/');
 	}
 }

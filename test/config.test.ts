@@ -157,6 +157,26 @@ describe("parseModels", () => {
 });
 
 describe("QmdConfig symlink resolution and reloadIfChanged", () => {
+	it("renames a newly excluded folder, preserving unrelated files and permissions", () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "qmd-rename-"));
+		try {
+			const file = path.join(dir, "index.yml");
+			fs.writeFileSync(file, "collections:\n  notes:\n    path: .\n", { mode: 0o600 });
+			const config = new QmdConfig({ projectDir: dir, configPath: () => file } as QmdRunner, dir);
+			config.reload();
+			fs.appendFileSync(file, '    ignore:\n      - "Old/Archive/**"\n      - "*.tmp"\n');
+			fs.writeFileSync(file + ".tmp", "another writer");
+			config.rename("Old", "New");
+			expect(config.folders).toEqual(["New/Archive"]);
+			expect(config.otherPatterns).toEqual(["*.tmp"]);
+			expect(fs.readFileSync(file + ".tmp", "utf8")).toBe("another writer");
+			if (process.platform !== "win32") expect(fs.statSync(file).mode & 0o777).toBe(0o600);
+			expect(fs.readdirSync(dir).sort()).toEqual(["index.yml", "index.yml.tmp"]);
+		} finally {
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
 	it("matches vault folders across symlinked collection roots and detects external edits", () => {
 		const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "qmd-cfg-"));
 		try {
