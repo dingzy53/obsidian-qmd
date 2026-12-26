@@ -388,12 +388,21 @@ export class QmdServer {
 		port = this.port
 	): Promise<T> {
 		return new Promise<T>((resolve, reject) => {
+			if (!Number.isInteger(port) || port < 1 || port > 65535) {
+				return reject(new Error('The qmd server is not running.'));
+			}
 			const payload = body === undefined ? undefined : JSON.stringify(body);
 			const headers: Record<string, string | number> = payload
 				? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) }
 				: {};
 			const req = http.request({ host: 'localhost', port, path, method, headers, signal, timeout: timeoutMs }, (res) => {
 				const chunks: Buffer[] = [];
+				const incomplete = () => reject(new Error('The qmd server closed the connection before finishing the response.'));
+				res.once('error', reject);
+				res.once('aborted', incomplete);
+				res.once('close', () => {
+					if (!res.complete) incomplete();
+				});
 				res.on('data', (chunk: Buffer) => chunks.push(chunk));
 				res.on('end', () => {
 					const text = Buffer.concat(chunks).toString('utf8');
@@ -407,7 +416,11 @@ export class QmdServer {
 					}
 				});
 			});
-			req.on('timeout', () => req.destroy(new Error('qmd server timed out')));
+			// Socket timeouts cover inactivity. A slow stream also needs an absolute deadline.
+			const expire = () => req.destroy(new Error('The qmd server timed out. Check indexing progress and retry.'));
+			const deadline = window.setTimeout(expire, timeoutMs);
+			req.once('close', () => window.clearTimeout(deadline));
+			req.once('timeout', expire);
 			req.on('error', reject);
 			req.end(payload);
 		});
