@@ -26,7 +26,7 @@ function loaded(): void {
 		server: qmd.server(),
 		search: { invalidate: vi.fn() },
 		models: { stop: stops.models },
-		indexer: { schedule, abort: stops.indexer },
+		indexer: { schedule, abort: stops.indexer, clearError: vi.fn() },
 		saveData: () => Promise.resolve(),
 	});
 }
@@ -72,6 +72,30 @@ describe("QmdPlugin unload", () => {
 		await quitting;
 		expect(qmd.live).toHaveLength(0);
 		for (const stop of Object.values(stops)) expect(stop).toHaveBeenCalledOnce();
+	});
+
+	it("applies only the latest configuration and clears a recovered status", async () => {
+		loaded();
+		const clear = vi.spyOn(plugin.indexer, "clearError");
+		const apply = () => (plugin as unknown as { applyConfig(): Promise<void> }).applyConfig();
+		const first = apply();
+		await advance(100);
+		const next = apply();
+		await advance(2000);
+		await Promise.all([first, next]);
+		expect(clear).toHaveBeenCalledOnce();
+		expect(qmd.children).toHaveLength(1);
+	});
+
+	it("ignores a late status check when a settings window closes", async () => {
+		loaded();
+		const clear = vi.spyOn(plugin.indexer, "clearError");
+		const controller = new AbortController();
+		const checking = plugin.checkIndex(controller.signal);
+		controller.abort();
+		await advance(500);
+		await checking;
+		expect(clear).not.toHaveBeenCalled();
 	});
 
 	it("cancels a server restart waiting for changed settings", async () => {

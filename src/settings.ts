@@ -1,5 +1,5 @@
 import { App, ButtonComponent, Notice, PluginSettingTab, Setting, SettingDefinitionItem } from 'obsidian';
-import { formatBytes, formatPullButton } from './qmd/models';
+import { activeDownload, formatBytes, formatDownload, formatPullButton } from './qmd/models';
 import type QmdPlugin from './main';
 import { DEFAULT_SETTINGS, QmdSettings } from './types';
 import { FolderPicker } from './ui/folder-picker';
@@ -214,13 +214,19 @@ export class QmdSettingTab extends PluginSettingTab {
 		];
 	}
 
-	private renderIndexStatus(setting: Setting): void {
+	private renderIndexStatus(setting: Setting): () => void {
 		const { plugin } = this;
+		const win = setting.settingEl.win;
+		let controller: AbortController | undefined;
 		const check = async () => {
+			controller?.abort();
+			controller = new AbortController();
+			const { signal } = controller;
 			setting.setDesc('Checking…');
-			const status = await plugin.runner.verify();
-			plugin.refreshStatus();
-			plugin.config.reload(); // picks up hand edits; a change renders this tab again
+			const status = await plugin.checkIndex(signal);
+			if (signal.aborted || !setting.settingEl.isConnected) return;
+			plugin.config.reload();
+			if (signal.aborted || !setting.settingEl.isConnected) return;
 			if (!status) {
 				setting.setDesc(plugin.runner.problem ?? plugin.runner.checkError ?? 'Could not check the index.');
 				setting.settingEl.addClass('qmd-settings-error');
@@ -235,32 +241,54 @@ export class QmdSettingTab extends PluginSettingTab {
 			);
 		};
 		setting.addButton((btn) => btn.setButtonText('Check').onClick(() => void check()));
+		const cleanup = () => {
+			controller?.abort();
+			win.removeEventListener('pagehide', cleanup);
+		};
+		win.addEventListener('pagehide', cleanup, { once: true });
 		void check();
+		return cleanup;
 	}
 
-	private renderUpdateNow(setting: Setting): void {
+	private renderUpdateNow(setting: Setting): () => void {
 		const { plugin } = this;
+		let button: ButtonComponent | undefined;
 		const describe = () => {
 			const { lastIndexRun } = plugin.settings;
 			const last = lastIndexRun ? new Date(lastIndexRun).toLocaleString() : 'never';
-			setting.setDesc(`Last refresh: ${last}${plugin.indexer.message ? ` (${plugin.indexer.message})` : ''}.`);
+			const { state, message } = plugin.indexer;
+			const busy = state !== 'idle' && state !== 'error';
+			button?.setDisabled(busy).setButtonText(busy ? 'Updating…' : 'Update now');
+			setting.setDesc(busy ? `Index job in progress (${state})…` : `Last refresh: ${last}${message ? ` (${message})` : ''}.`);
 		};
+		setting.addButton((btn) => {
+			button = btn;
+			btn.onClick(() => plugin.updateIndex());
+		});
+		return this.watch(setting, (refresh) => plugin.indexer.onChange(refresh), describe);
+	}
+
+	/** A detached settings row can outlive its window even when the tab remains registered. */
+	private watch(setting: Setting, listen: (refresh: () => void) => () => void,
+		describe: () => void, poll?: () => boolean): () => void {
+		const win = setting.settingEl.win;
+		let timer: number | undefined;
+		const refresh = () => {
+			if (!setting.settingEl.isConnected) cleanup();
+			else describe();
+		};
+		const off = listen(refresh);
+		const cleanup = () => {
+			if (timer !== undefined) win.clearInterval(timer);
+			win.removeEventListener('pagehide', cleanup);
+			off();
+		};
+		win.addEventListener('pagehide', cleanup, { once: true });
+		if (poll) timer = win.setInterval(() => {
+			if (!setting.settingEl.isConnected || poll()) refresh();
+		}, 1000);
 		describe();
-		setting.addButton((btn) =>
-			btn.setButtonText('Update now').onClick(async () => {
-				btn.setDisabled(true).setButtonText('Updating…');
-				if (plugin.runner.problem) {
-					await plugin.runner.verify();
-					if (!plugin.runner.problem) plugin.indexer.clearError();
-					plugin.refreshStatus();
-					if (!plugin.runner.problem) void plugin.server.start();
-				}
-				await plugin.indexer.run();
-				plugin.search.invalidate();
-				btn.setDisabled(false).setButtonText('Update now');
-				describe();
-			})
-		);
+		return cleanup;
 	}
 
 	private renderPurge(setting: Setting): void {
@@ -272,6 +300,7 @@ export class QmdSettingTab extends PluginSettingTab {
 				.onClick(async () => {
 					btn.setDisabled(true).setButtonText('Purging…');
 					await plugin.indexer.purge();
+					if (!setting.settingEl.isConnected) return;
 					btn.setDisabled(false).setButtonText('Purge');
 					const failed = plugin.indexer.state === 'error';
 					new Notice(failed ? `Purge failed: ${plugin.indexer.message}` : 'Removed notes purged.', failed ? 10000 : 4000);
@@ -288,7 +317,8 @@ export class QmdSettingTab extends PluginSettingTab {
 			const allStates = models.states(models.allModels());
 			button?.setDisabled(pulling).setButtonText(formatPullButton(allStates, pulling));
 			if (models.busy) {
-				setting.setDesc(`${models.progress(models.allModels()) ?? 'Checking the models'}…`);
+				const active = activeDownload(allStates);
+				setting.setDesc(active ? `${formatDownload(active)}…` : 'Checking the models…');
 				return;
 			}
 			const missing = allStates.filter((state) => !state.present);
@@ -310,21 +340,13 @@ export class QmdSettingTab extends PluginSettingTab {
 			btn.onClick(async () => {
 				const hadMissing = models.states(models.allModels()).some((state) => !state.present);
 				await models.pull();
+				if (!setting.settingEl.isConnected) return;
 				const failed = models.state === 'error';
 				const ok = hadMissing ? 'Models downloaded.' : 'Models checked.';
 				new Notice(failed ? `Model download failed: ${models.message}` : ok, failed ? 10000 : 4000);
 			});
 		});
-		describe();
-		// A download shows no output of its own, so its progress is read from the cache.
-		const timer = window.setInterval(() => {
-			if (models.busy) describe();
-		}, 1000);
-		const off = models.onChange(describe);
-		return () => {
-			window.clearInterval(timer);
-			off();
-		};
+		return this.watch(setting, (refresh) => models.onChange(refresh), describe, () => models.busy);
 	}
 
 	private renderServerStatus(setting: Setting): () => void {
@@ -337,14 +359,13 @@ export class QmdSettingTab extends PluginSettingTab {
 			logText.setText(server.log.join('\n'));
 			log.toggle(server.log.length > 0);
 		};
-		describe();
 		setting.addButton((btn) =>
 			btn.setButtonText('Restart').onClick(async () => {
 				btn.setDisabled(true);
 				await this.plugin.restartServer();
-				btn.setDisabled(false);
+				if (setting.settingEl.isConnected) btn.setDisabled(false);
 			})
 		);
-		return server.onChange(describe);
+		return this.watch(setting, (refresh) => server.onChange(refresh), describe);
 	}
 }

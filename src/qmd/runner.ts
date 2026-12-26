@@ -184,7 +184,7 @@ export class QmdRunner {
 
 	private async command(args: string[], watchBus = false) {
 		if (!this.configPath()) {
-			throw new Error(`No .qmd/index.yml in ${this.projectDir}. Run "qmd init" there or fix the index location.`);
+			throw new Error(`No .qmd/index.yml in ${this.projectDir}. Run "qmd init" and "qmd collection add ." there, or fix the index location.`);
 		}
 		const binary = await this.resolveBinary();
 		const dir = this.projectDir;
@@ -328,8 +328,8 @@ export class QmdRunner {
 		}
 	}
 
-	async status(): Promise<QmdStatus> {
-		const out = stripAnsi(await this.exec(['status'], { timeoutMs: 15000 }));
+	async status(signal?: AbortSignal): Promise<QmdStatus> {
+		const out = stripAnsi(await this.exec(['status'], { timeoutMs: 15000, signal }));
 		const num = (re: RegExp) => Number(re.exec(out)?.[1] ?? 0);
 		return {
 			indexPath: /^Index:\s*(.+)$/m.exec(out)?.[1].trim() ?? '',
@@ -348,19 +348,27 @@ export class QmdRunner {
 	 * set `problem`; any other failed or slow `qmd status` (say, during an embed) is
 	 * reported in `checkError` and does not block searching.
 	 */
-	async verify(): Promise<QmdStatus | null> {
+	async verify(signal?: AbortSignal): Promise<QmdStatus | null> {
+		if (signal?.aborted || this.disposed) return null;
+		const project = this.projectDir;
+		const binary = this.getSettings().qmdBinaryPath;
+		const stale = () => signal?.aborted || this.disposed || this.projectDir !== project || this.getSettings().qmdBinaryPath !== binary;
 		if (this.problem) this.resetBinary();
 		this.checkError = null;
 		const configPath = this.configPath();
 		if (!configPath) {
-			this.problem = `No .qmd/index.yml in ${this.projectDir}. Run "qmd init" there or fix the index location.`;
+			this.problem = `No .qmd/index.yml in ${this.projectDir}. Run "qmd init" and "qmd collection add ." there, or fix the index location.`;
 			return null;
 		}
 		let status: QmdStatus;
 		try {
-			status = await this.status();
+			status = await this.status(signal);
+			if (stale()) return null;
 		} catch (e) {
-			this.problem = await this.startProblem(e);
+			if (stale()) return null;
+			const problem = await this.startProblem(e);
+			if (stale()) return null;
+			this.problem = problem;
 			if (!this.problem) {
 				this.problem = this.collectionsProblem(configPath);
 				this.checkError = e instanceof Error ? e.message : String(e);

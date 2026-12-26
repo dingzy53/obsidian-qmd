@@ -36,6 +36,7 @@ export default class QmdPlugin extends Plugin {
 	private statusDot: HTMLElement | null = null;
 	private statusEl: HTMLElement | null = null;
 	private unloaded = false;
+	private configCheck: AbortController | null = null;
 	private closing: Promise<void> | null = null;
 	private reconfigure = debounce(() => void this.applyConfig(), 1000, true);
 	// Several folders changed in a row make one `qmd update`.
@@ -169,6 +170,7 @@ export default class QmdPlugin extends Plugin {
 	private shutdown(): Promise<void> {
 		if (this.closing) return this.closing;
 		this.unloaded = true;
+		this.configCheck?.abort();
 		this.reconfigure.cancel();
 		this.reindex.cancel();
 		this.excerpts.dispose();
@@ -190,12 +192,24 @@ export default class QmdPlugin extends Plugin {
 
 	/** The index location, binary or server settings changed: check again and restart the server. */
 	private async applyConfig(): Promise<void> {
+		if (this.unloaded) return;
+		this.configCheck?.abort();
+		const check = this.configCheck = new AbortController();
 		this.runner.resetBinary();
 		this.search.invalidate();
 		await this.server.stop();
-		await this.runner.verify();
+		if (check.signal.aborted) return;
+		await this.checkIndex(check.signal);
+		if (!check.signal.aborted) await this.server.start();
+	}
+
+	async checkIndex(signal?: AbortSignal) {
+		if (this.unloaded || signal?.aborted) return null;
+		const status = await this.runner.verify(signal);
+		if (this.unloaded || signal?.aborted) return null;
+		if (!this.runner.problem) this.indexer.clearError();
 		this.refreshStatus();
-		await this.server.start();
+		return status;
 	}
 
 	async loadSettings(): Promise<void> {
@@ -204,6 +218,7 @@ export default class QmdPlugin extends Plugin {
 	}
 
 	async saveSettings(reconfigure = false): Promise<void> {
+		if (reconfigure) this.configCheck?.abort();
 		await this.saveData(this.settings);
 		if (reconfigure && !this.unloaded) this.reconfigure();
 	}
@@ -249,6 +264,7 @@ export default class QmdPlugin extends Plugin {
 
 	private async applyExclusions(): Promise<void> {
 		await this.indexer.rerun();
+		if (this.unloaded) return;
 		const removed = this.indexer.takeRemoved();
 		if (this.indexer.state === 'error') new Notice(`Index refresh failed: ${this.indexer.message}`, 10000);
 		else if (removed > 0) {
@@ -260,22 +276,21 @@ export default class QmdPlugin extends Plugin {
 	async updateIndex(): Promise<void> {
 		// The user may have fixed the problem outside Obsidian (installed qmd, added a collection).
 		if (this.runner.problem) {
-			await this.runner.verify();
-			if (!this.runner.problem) this.indexer.clearError();
-			this.refreshStatus();
+			await this.checkIndex();
+			if (this.unloaded) return;
 			if (!this.runner.problem) void this.server.start();
 		}
 		await this.indexer.run();
+		if (this.unloaded) return;
 		this.search.invalidate();
 		const failed = this.indexer.state === 'error';
 		new Notice(`Index ${failed ? 'refresh failed: ' : 'refreshed: '}${this.indexer.message}`, failed ? 10000 : 4000);
 	}
 
 	async restartServer(): Promise<void> {
-		await this.runner.verify();
+		await this.checkIndex();
+		if (this.unloaded) return;
 		this.search.invalidate();
-		if (!this.runner.problem) this.indexer.clearError();
-		this.refreshStatus();
 		await this.server.restart();
 	}
 
