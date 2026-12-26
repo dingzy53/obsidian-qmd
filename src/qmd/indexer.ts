@@ -20,9 +20,11 @@ export class QmdIndexer {
 
 	private removed = 0;
 	private job: Promise<void> | null = null;
+	private lastKind: 'refresh' | 'purge' | null = null;
 	private child: ChildProcess | null = null;
 	private aborted = false;
 	private launchTimer: number | null = null;
+	private dailyTimer: number | null = null;
 	private listeners = new Set<() => void>();
 
 	constructor(
@@ -60,11 +62,10 @@ export class QmdIndexer {
 		if (this.getSettings().refreshOnLaunch) {
 			this.launchTimer = window.setTimeout(() => void this.run(), LAUNCH_DELAY_MS);
 		}
-		plugin.registerInterval(
-			window.setInterval(() => {
-				if (this.dailyDue()) void this.run();
-			}, DAILY_CHECK_MS)
-		);
+		this.dailyTimer = window.setInterval(() => {
+			if (this.dailyDue()) void this.run();
+		}, DAILY_CHECK_MS);
+		plugin.registerInterval(this.dailyTimer);
 	}
 
 	private dailyDue(): boolean {
@@ -75,38 +76,41 @@ export class QmdIndexer {
 		return Date.now() >= mark.getTime() && s.lastIndexRun < mark.getTime();
 	}
 
-	/** Single-flight: a second call while a refresh is running joins it. */
-	run(): Promise<void> {
+	/** Coalesce identical requests, but never let a refresh stand in for a cleanup. */
+	private enqueue(kind: 'refresh' | 'purge', force = false): Promise<void> {
 		if (this.aborted) return Promise.resolve();
-		this.job ??= this.execute().finally(() => {
-			this.job = null;
+		if (!force && this.job && kind === this.lastKind) return this.job;
+		const next = (this.job ?? Promise.resolve()).then(async () => {
+			if (this.aborted) return;
+			if (kind === 'purge') await this.executePurge();
+			else await this.execute();
+		}).catch((error: unknown) => this.fail(error)).finally(() => {
+			if (this.job === next) this.job = null;
 		});
-		return this.job;
+		this.job = next;
+		this.lastKind = kind;
+		return next;
 	}
 
-	/** For a changed config: a job already running may have read the old one, so this starts a new one after it. */
-	async rerun(): Promise<void> {
-		await this.job;
-		if (!this.aborted) await this.run();
+	run(): Promise<void> {
+		return this.enqueue('refresh');
 	}
 
-	/**
-	 * Delete what notes no longer indexed left behind: their text and vectors, plus the
-	 * LLM cache. `qmd cleanup` ends with VACUUM, so the server is off while it runs.
-	 */
-	async purge(): Promise<void> {
-		await this.job;
-		if (this.aborted) return;
-		this.job ??= this.executePurge().finally(() => {
-			this.job = null;
-		});
-		return this.job;
+	/** A running refresh may have read the config before the last change. */
+	rerun(): Promise<void> {
+		return this.enqueue('refresh', true);
+	}
+
+	/** Run qmd cleanup with the server off, since it ends with VACUUM. */
+	purge(): Promise<void> {
+		return this.enqueue('purge');
 	}
 
 	/** Stop for good (plugin unload): kills the running job, and no other starts after it. */
 	abort(): void {
 		this.aborted = true;
 		if (this.launchTimer !== null) window.clearTimeout(this.launchTimer);
+		if (this.dailyTimer !== null) window.clearInterval(this.dailyTimer);
 		if (this.child) void this.runner.stop(this.child);
 	}
 
