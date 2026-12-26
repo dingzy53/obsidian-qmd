@@ -55,12 +55,10 @@ export function toLexQuery(text: string): string {
 
 /** Vector queries reject lex syntax: drop quoted-phrase marks and whole negated terms. */
 export function toVecQuery(text: string): string {
-	return text
-		.replace(/(^|\s)-"[^"]*"/g, '$1')
-		.replace(/(^|\s)-[\w"]\S*/g, '$1')
-		.replace(/"/g, ' ')
-		.replace(/\s+/g, ' ')
-		.trim();
+	// Handle quoted content before unquoted negation, including numeric values and CLI flags.
+	const unquoted = text.replace(/(?:^|\s)-"[^"]*"|"([^"]*)"|(?:^|\s)-[\w"]\S*/g,
+		(_token, phrase: string | undefined) => phrase === undefined ? ' ' : ` ${phrase} `);
+	return proseToVecQuery(unquoted.replace(/"/g, ' '));
 }
 
 /** Note text as a vector query: list dashes and negative numbers must not read as negation. */
@@ -92,12 +90,42 @@ function safeDecode(segment: string): string {
 	}
 }
 
-function parseJsonArray(output: string): RawResult[] {
-	const first = output.indexOf('[');
-	const last = output.lastIndexOf(']');
-	if (first === -1 || last <= first) return [];
-	const parsed: unknown = JSON.parse(output.substring(first, last + 1));
-	return Array.isArray(parsed) ? (parsed as RawResult[]) : [];
+/** Keep JSON strings intact even if native libraries write bracketed messages to stdout. */
+export function parseJsonArray(output: string): RawResult[] {
+	const parse = (json: string): RawResult[] | null => {
+		try {
+			const value: unknown = JSON.parse(json);
+			if (!Array.isArray(value) || !value.every((item: unknown) =>
+				item !== null && typeof item === 'object' && 'file' in item && typeof item.file === 'string')) return null;
+			return value as RawResult[];
+		} catch {
+			return null;
+		}
+	};
+	const whole = parse(output.trim());
+	if (whole) return whole;
+	let start = -1;
+	let depth = 0;
+	let quoted = false;
+	for (let i = 0; i < output.length; i++) {
+		const c = output[i];
+		if (start === -1) {
+			if (c !== '[') continue;
+			let j = i + 1;
+			while (j < output.length && /\s/.test(output[j])) j++;
+			if (output[j] !== '{' && output[j] !== ']') continue;
+			start = i;
+			depth = 1;
+		} else if (quoted && c === '\\') i++;
+		else if (c === '"') quoted = !quoted;
+		else if (!quoted && c === '[') depth++;
+		else if (!quoted && c === ']' && --depth === 0) {
+			const items = parse(output.slice(start, i + 1));
+			if (items) return items;
+			start = -1;
+		}
+	}
+	return [];
 }
 
 export class QmdSearch {
@@ -211,6 +239,7 @@ export class QmdSearch {
 		const searches: { type: string; query: string }[] = [];
 		if (lex) searches.push({ type: 'lex', query: lex });
 		if (vec) searches.push({ type: 'vec', query: vec });
+		if (!searches.length) return [];
 		// rerank must be sent explicitly: it defaults to on, which takes minutes on CPU.
 		const body = { searches, limit, rerank: false };
 		const res = await this.models.withEmbedding(signal, () =>

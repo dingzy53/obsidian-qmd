@@ -14,6 +14,7 @@ import {
 	DEFAULT_DEEP_TIMEOUT_MIN,
 	deepSearchStatus,
 	deepSearchTimeoutMs,
+	parseJsonArray,
 	proseToVecQuery,
 	QmdSearch,
 	SLOW_DEEP_SEARCH_MS,
@@ -39,8 +40,35 @@ describe("toVecQuery", () => {
 	it("removes negated terms and phrases", () => {
 		expect(toVecQuery('foo -bar -"baz qux" quux')).toBe("foo quux");
 	});
+	it.each([
+		['"-foo"', "foo"],
+		['"exit -1"', "exit 1"],
+		['foo "-bar" -omit', "foo bar"],
+		['"--flag" -"exact negation"', "flag"],
+	])("keeps quoted terms without sending vector negation for %s", (query, expected) => {
+		expect(toVecQuery(query)).toBe(expected);
+	});
 	it("removes quote marks", () => {
 		expect(toVecQuery('"exact phrase"')).toBe("exact phrase");
+	});
+});
+
+describe("qmd CLI JSON", () => {
+	it("ignores bracketed log messages around multiline results and brackets in strings", () => {
+		const rows = [{ file: "qmd://vault/A.md", snippet: 'foo ] " [bar]' }];
+		const text = JSON.stringify(rows, null, 2);
+		expect(parseJsonArray(text)).toEqual(rows);
+		expect(parseJsonArray(`[llama] warning\n${text}\n[done]`)).toEqual(rows);
+		expect(parseJsonArray("[]")).toEqual([]);
+		expect(parseJsonArray('[{"missing":"file"}]')).toEqual([]);
+	});
+
+	it("does not issue an empty REST query", async () => {
+		const request = vi.fn();
+		const search = new QmdSearch({} as App, {} as QmdRunner, { state: "ready", request } as unknown as QmdServer,
+			{ reloadIfChanged: () => false } as QmdConfig, {} as QmdModels, () => DEFAULT_SETTINGS, "/vault");
+		await expect(search.fast('"')).resolves.toEqual({ results: [], degraded: false });
+		expect(request).not.toHaveBeenCalled();
 	});
 });
 
