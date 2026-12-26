@@ -23,7 +23,7 @@ let found: () => void;
 beforeEach(() => {
 	qmd = setupFakes();
 	spawned.start = (args) => {
-		const child = new FakeChild(args, qmd.timing, false);
+		const child = new FakeChild(args, qmd.timing, qmd.ignoreSigint);
 		qmd.children.push(child);
 		return child;
 	};
@@ -45,7 +45,7 @@ afterEach(() => {
 /** What onunload does with downloads and one-off commands. */
 function unload(): void {
 	models.stop();
-	runner.dispose();
+	void runner.dispose();
 }
 
 describe("unload and one-off qmd commands", () => {
@@ -56,6 +56,31 @@ describe("unload and one-off qmd commands", () => {
 		expect(qmd.live).toHaveLength(1);
 		unload();
 		expect(qmd.children[0].signals).toEqual(["SIGINT"]);
+		await advance(1000);
+		await search;
+		expect(qmd.live).toHaveLength(0);
+	});
+
+	it("escalates a stuck command at the deadline and waits for cleanup on quit", async () => {
+		found();
+		qmd.ignoreSigint = true;
+		const search = expect(runner.exec(["query", "x"])).rejects.toThrow("aborted");
+		await advance(1);
+		const closing = runner.dispose();
+		await advance(2999);
+		expect(qmd.children[0].signals).toEqual(["SIGINT"]);
+		await advance(10);
+		await Promise.all([search, closing]);
+		expect(qmd.children[0].signals).toEqual(["SIGINT", "SIGKILL"]);
+		expect(qmd.live).toHaveLength(0);
+	});
+
+	it("cancels when disposal wins between spawn and exec registering the child", async () => {
+		const child = new FakeChild(["query"], qmd.timing, false);
+		qmd.children.push(child);
+		vi.spyOn(runner, "spawn").mockResolvedValue(child as unknown as import("child_process").ChildProcess);
+		const search = expect(runner.exec(["query"])).rejects.toThrow("aborted");
+		void runner.dispose();
 		await advance(1000);
 		await search;
 		expect(qmd.live).toHaveLength(0);

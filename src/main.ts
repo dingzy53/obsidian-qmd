@@ -34,6 +34,7 @@ export default class QmdPlugin extends Plugin {
 	private statusDot: HTMLElement | null = null;
 	private statusEl: HTMLElement | null = null;
 	private unloaded = false;
+	private closing: Promise<void> | null = null;
 	private reconfigure = debounce(() => void this.applyConfig(), 1000, true);
 	// Several folders changed in a row make one `qmd update`.
 	private reindex = debounce(() => void this.applyExclusions(), 2000, true);
@@ -150,7 +151,7 @@ export default class QmdPlugin extends Plugin {
 		this.register(this.indexer.onChange(() => this.refreshStatus()));
 		this.refreshStatus();
 
-		this.registerEvent(this.app.workspace.on('quit', () => void this.server.dispose()));
+		this.registerEvent(this.app.workspace.on('quit', (tasks) => tasks.add(() => this.shutdown())));
 		this.app.workspace.onLayoutReady(() => {
 			if (this.unloaded) return;
 			// `create` also fires for every existing file while the vault loads.
@@ -160,14 +161,19 @@ export default class QmdPlugin extends Plugin {
 	}
 
 	onunload(): void {
+		void this.shutdown();
+	}
+
+	private shutdown(): Promise<void> {
+		if (this.closing) return this.closing;
 		this.unloaded = true;
 		this.reconfigure.cancel();
 		this.reindex.cancel();
-		if (!this.server) return; // disabled while onload() was still reading the settings
+		if (!this.server) return Promise.resolve(); // disabled while onload() was still reading the settings
 		this.indexer.abort();
 		this.models.stop();
-		void this.server.dispose();
-		this.runner.dispose();
+		this.closing = Promise.all([this.server.dispose(), this.runner.dispose()]).then(() => undefined);
+		return this.closing;
 	}
 
 	private async start(): Promise<void> {
@@ -196,7 +202,7 @@ export default class QmdPlugin extends Plugin {
 
 	async saveSettings(reconfigure = false): Promise<void> {
 		await this.saveData(this.settings);
-		if (reconfigure) this.reconfigure();
+		if (reconfigure && !this.unloaded) this.reconfigure();
 	}
 
 	/** Put a query at the top of the recent-searches list. */

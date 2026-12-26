@@ -61,6 +61,19 @@ describe("QmdPlugin unload", () => {
 		for (const stop of Object.values(stops)) expect(stop).toHaveBeenCalledOnce();
 	});
 
+	it("shares the complete shutdown task between quit and unload", async () => {
+		loaded();
+		void start();
+		await advance(2000);
+		const quitting = (plugin as unknown as { shutdown(): Promise<void> }).shutdown();
+		plugin.onunload();
+		expect(qmd.children[0].signals).toEqual(["SIGINT"]);
+		await advance(2000);
+		await quitting;
+		expect(qmd.live).toHaveLength(0);
+		for (const stop of Object.values(stops)) expect(stop).toHaveBeenCalledOnce();
+	});
+
 	it("cancels a server restart waiting for changed settings", async () => {
 		loaded();
 		await plugin.saveSettings(true);

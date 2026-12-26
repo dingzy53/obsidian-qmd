@@ -104,7 +104,7 @@ export class QmdIndexer {
 	abort(): void {
 		this.aborted = true;
 		if (this.launchTimer !== null) window.clearTimeout(this.launchTimer);
-		if (this.child) this.runner.kill(this.child);
+		if (this.child) void this.runner.stop(this.child);
 	}
 
 	/** Clear a sticky error once the underlying problem (such as a missing index) has been fixed. */
@@ -201,18 +201,22 @@ export class QmdIndexer {
 		const child = await this.runner.spawn(args);
 		this.child = child;
 		// abort() while the spawn was pending could not see this child.
-		if (this.aborted) this.runner.kill(child);
+		if (this.aborted) void this.runner.stop(child);
 		let output = '';
 		const take = (data: Buffer) => {
 			output = (output + data.toString('utf8')).slice(-20000);
 		};
 		child.stdout?.on('data', take);
 		child.stderr?.on('data', take);
-		const code = await new Promise<number | null>((resolve, reject) => {
-			child.once('error', reject);
-			child.once('close', resolve);
-		});
-		this.child = null;
+		let code: number | null;
+		try {
+			code = await new Promise<number | null>((resolve, reject) => {
+				child.once('error', reject);
+				child.once('close', resolve);
+			});
+		} finally {
+			this.child = null;
+		}
 		this.checkAborted();
 		const text = stripAnsi(output);
 		if (code !== 0) {

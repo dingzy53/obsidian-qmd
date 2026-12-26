@@ -1,6 +1,7 @@
 import type { ChildProcess } from "child_process";
 import { EventEmitter } from "events";
 import { vi } from "vitest";
+import { waitForExit } from "../src/qmd/process";
 import type { QmdRunner } from "../src/qmd/runner";
 import { QmdServer, type ManagedServerRecord } from "../src/qmd/server";
 import { DEFAULT_SETTINGS, type QmdSettings } from "../src/types";
@@ -104,6 +105,14 @@ export class FakeQmd {
 		}
 		this.peak = Math.max(this.peak, this.liveServers.length);
 		return child as unknown as ChildProcess;
+	};
+
+	isRunning = (child: ChildProcess): boolean =>
+		(child as unknown as FakeChild).live || (child.exitCode === null && child.signalCode === null);
+
+	stop = (child: ChildProcess): Promise<void> => {
+		this.kill(child);
+		return waitForExit(this, child, 3000);
 	};
 
 	kill = (child: ChildProcess, signal: NodeJS.Signals = "SIGINT"): void => {

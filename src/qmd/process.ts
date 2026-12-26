@@ -22,17 +22,16 @@ export function running(child: ChildProcess, flatpak: boolean): boolean {
  * A caller that parses diagnostic output also needs the last pipe reads.
  */
 export async function waitForExit(
-	runner: Pick<QmdRunner, 'kill' | 'isFlatpak'>,
+	runner: Pick<QmdRunner, 'kill' | 'isRunning'>,
 	child: ChildProcess,
 	graceMs: number,
 	drained: () => boolean = () => true
 ): Promise<void> {
-	const flatpak = runner.isFlatpak();
 	const deadline = Date.now() + graceMs;
-	while (running(child, flatpak) || !drained()) {
+	while (runner.isRunning(child) || !drained()) {
 		const left = deadline - Date.now();
 		if (left <= 0) {
-			if (running(child, flatpak)) runner.kill(child, 'SIGKILL');
+			if (runner.isRunning(child)) runner.kill(child, 'SIGKILL');
 			return;
 		}
 		await new Promise<void>((resolve) => window.setTimeout(resolve, Math.min(100, left)));

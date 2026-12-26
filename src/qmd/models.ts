@@ -184,7 +184,8 @@ export async function fetchRemoteEtag(url: string): Promise<string | null> {
 export async function seedMissingEtags(
 	dir: string,
 	specs: ModelSpec[],
-	getEtag: (url: string) => Promise<string | null> = fetchRemoteEtag
+	getEtag: (url: string) => Promise<string | null> = fetchRemoteEtag,
+	stopped: () => boolean = () => false
 ): Promise<string[]> {
 	const seeded: string[] = [];
 	await Promise.all(
@@ -193,9 +194,9 @@ export async function seedMissingEtags(
 			const etagPath = path.join(dir, `${spec.file}.etag`);
 			if (fs.existsSync(etagPath)) return;
 			const etag = await getEtag(spec.url);
-			if (!etag) return;
+			if (!etag || stopped()) return;
 			try {
-				fs.writeFileSync(etagPath, `${etag}\n`, 'utf8');
+				fs.writeFileSync(etagPath, `${etag}\n`, { flag: 'wx' });
 				seeded.push(spec.file);
 			} catch {
 				// Best effort: if the cache is not writable, `qmd pull` will report it.
@@ -242,6 +243,7 @@ export class QmdModels {
 	message = '';
 
 	private pullJob: Promise<void> | null = null;
+	private stopped = false;
 	private pullChild: ChildProcess | null = null;
 	/** Deep searches closed mid-download, left running so the download is not lost. */
 	private released = new Map<ChildProcess, Promise<void>>();
@@ -328,6 +330,10 @@ export class QmdModels {
 
 	/** Keep a deep search that was closed mid-download running until it exits. */
 	release(child: ChildProcess): void {
+		if (this.stopped) {
+			void this.runner.stop(child);
+			return;
+		}
 		const done = new Promise<void>((resolve) => {
 			if (child.exitCode !== null || child.signalCode !== null) return resolve();
 			child.once('close', () => resolve());
@@ -342,6 +348,7 @@ export class QmdModels {
 
 	/** Run `qmd pull` with no timeout: the models are about 2.3 GB. One run at a time. */
 	pull(): Promise<void> {
+		if (this.stopped) return Promise.resolve();
 		if (!this.pullJob) {
 			this.pullJob = this.runPull().finally(() => {
 				this.pullJob = null;
@@ -357,9 +364,12 @@ export class QmdModels {
 		this.changed();
 		try {
 			await this.idle(undefined, false);
-			await seedMissingEtags(this.dir, this.allModels());
+			if (this.stopped) return;
+			await seedMissingEtags(this.dir, this.allModels(), undefined, () => this.stopped);
+			if (this.stopped) return;
 			const child = await this.runner.spawn(['pull']);
 			this.pullChild = child;
+			if (this.stopped) void this.runner.stop(child);
 			let output = '';
 			const take = (data: Buffer) => {
 				output = (output + data.toString('utf8')).slice(-4000);
@@ -385,7 +395,9 @@ export class QmdModels {
 
 	/** Stop every download (plugin unload). */
 	stop(): void {
-		if (this.pullChild) this.runner.kill(this.pullChild);
-		for (const child of this.released.keys()) this.runner.kill(child);
+		if (this.stopped) return;
+		this.stopped = true;
+		if (this.pullChild) void this.runner.stop(this.pullChild);
+		for (const child of this.released.keys()) void this.runner.stop(child);
 	}
 }
