@@ -55,10 +55,10 @@ export default class QmdPlugin extends Plugin {
 				return isServerRecord(raw) ? raw : null;
 			},
 			save: (record) => this.app.saveLocalStorage(SERVER_STORAGE_KEY, record),
-		});
+		}, () => this.models.canWarmUp());
 		this.models = new QmdModels(this.runner, () => this.config.models, getSettings);
 		this.search = new QmdSearch(this.app, this.runner, this.server, this.config, this.models, getSettings, this.vaultPath);
-		this.indexer = new QmdIndexer(this.runner, this.server, this.search, getSettings, () => this.saveSettings());
+		this.indexer = new QmdIndexer(this.runner, this.server, this.search, getSettings, () => this.saveSettings(), this.models);
 
 		this.registerView(VIEW_TYPE_SEARCH, (leaf) => new QmdSearchView(leaf, this));
 		this.registerView(VIEW_TYPE_RELATED, (leaf) => new QmdRelatedView(leaf, this));

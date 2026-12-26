@@ -26,6 +26,7 @@ export interface ExecOptions {
 	onRelease?: (child: ChildProcess) => void;
 }
 
+const BACKGROUND_POLL_MS = 5000;
 const ANSI_ESCAPE = new RegExp(`${String.fromCharCode(0x1b)}\\[[0-9;]*[A-Za-z]`, 'g');
 
 export function stripAnsi(text: string): string {
@@ -51,7 +52,7 @@ function realOrSelf(p: string): string {
 	}
 }
 
-function abortError(): Error {
+export function abortError(): Error {
 	const e = new Error('qmd command aborted');
 	e.name = 'AbortError';
 	return e;
@@ -218,7 +219,7 @@ export class QmdRunner {
 	 * Run a qmd command to completion and return its stdout. Aborting or timing out stops the process.
 	 * While `keepAlive()` is true (a model is downloading), the timeout starts over and an abort
 	 * hands the still-running process to `onRelease` instead of stopping it. A released process
-	 * stays under the same timeout, so it is stopped once its download stalls or it runs too long.
+	 * is polled even when active searches have no timeout, until its download ends or stalls.
 	 */
 	async exec(args: string[], opts: ExecOptions = {}): Promise<string> {
 		if (opts.signal?.aborted) throw abortError();
@@ -239,14 +240,17 @@ export class QmdRunner {
 			const cancel = () => stop(abortError());
 			this.running.add(cancel);
 			const onTimeout = () => {
-				if (opts.keepAlive?.()) timer = window.setTimeout(onTimeout, timeoutMs);
+				if (opts.keepAlive?.()) timer = window.setTimeout(onTimeout, released ? BACKGROUND_POLL_MS : timeoutMs);
 				else stop(new Error(`qmd ${args[0]} timed out`));
 			};
 			const onAbort = () => {
 				if (stopped) return;
 				if (!this.disposed && opts.onRelease && opts.keepAlive?.()) {
-					// The timeout still applies, so a released process whose download stalls is stopped.
+					// Even an unlimited search has no more work once the download finishes or stalls.
 					released = true;
+					out.length = err.length = 0;
+					if (timer !== null) window.clearTimeout(timer);
+					timer = window.setTimeout(onTimeout, BACKGROUND_POLL_MS);
 					this.running.delete(cancel);
 					opts.onRelease(child);
 					reject(abortError());

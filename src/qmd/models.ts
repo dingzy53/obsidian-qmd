@@ -4,7 +4,7 @@ import { requestUrl } from 'obsidian';
 import * as os from 'os';
 import * as path from 'path';
 import type { QmdSettings } from '../types';
-import { QmdRunner, stripAnsi } from './runner';
+import { abortError, QmdRunner, stripAnsi } from './runner';
 
 export type ModelRole = 'embed' | 'generate' | 'rerank';
 
@@ -86,13 +86,15 @@ export function resolveModel(role: ModelRole, configured: Partial<Record<ModelRo
 }
 
 /** Whether a model file is cached, and how far its download has got. */
-export function modelState(dir: string, spec: ModelSpec): ModelState {
-	let names: string[] = [];
+function cacheNames(dir: string): string[] {
 	try {
-		names = fs.readdirSync(dir);
+		return fs.readdirSync(dir);
 	} catch {
-		// no cache yet
+		return [];
 	}
+}
+
+export function modelState(dir: string, spec: ModelSpec, names = cacheNames(dir)): ModelState {
 	// qmd itself matches cached files by `includes(file)`. The `.etag` sidecars are not models.
 	const matching = names.filter((name) => name.includes(spec.file));
 	const present = matching.some((name) => name.endsWith('.gguf'));
@@ -243,6 +245,7 @@ export class QmdModels {
 	message = '';
 
 	private pullJob: Promise<void> | null = null;
+	private activeDownload: Promise<void> | null = null;
 	private stopped = false;
 	private pullChild: ChildProcess | null = null;
 	/** Deep searches closed mid-download, left running so the download is not lost. */
@@ -288,8 +291,10 @@ export class QmdModels {
 	}
 
 	states(specs: ModelSpec[]): ModelState[] {
+		if (!specs.length) return [];
 		const dir = this.dir;
-		return specs.map((spec) => modelState(dir, spec));
+		const names = cacheNames(dir);
+		return specs.map((spec) => modelState(dir, spec, names));
 	}
 
 	/** Progress text for the first model still missing, or null when all are cached. */
@@ -302,22 +307,46 @@ export class QmdModels {
 		return new DownloadWatch(() => this.states(specs));
 	}
 
-	/** True while `qmd pull` or a released deep search runs. */
+	canWarmUp(): boolean {
+		return !this.stopped && !this.busy && this.states(this.specs(['embed'])).every((state) => state.present);
+	}
+
+	withEmbedding<T>(signal: AbortSignal | undefined, work: () => Promise<T>): Promise<T> {
+		return this.withModels(this.specs(['embed']), signal, work);
+	}
+
+	/** Reserve a missing model synchronously, before starting its CLI or HTTP operation. */
+	async withModels<T>(specs: ModelSpec[], signal: AbortSignal | undefined, work: () => Promise<T>): Promise<T> {
+		while (this.busy) await this.idle(signal);
+		if (this.stopped || signal?.aborted) throw abortError();
+		if (this.states(specs).every((state) => state.present)) return work();
+
+		let release!: () => void;
+		this.activeDownload = new Promise<void>((resolve) => { release = resolve; });
+		try {
+			this.changed();
+			return await work();
+		} finally {
+			this.activeDownload = null;
+			release();
+			this.changed();
+		}
+	}
+
+	/** True while a model writer owns or is waiting for the cache. */
 	get busy(): boolean {
-		return this.pullJob !== null || this.released.size > 0;
+		return this.activeDownload !== null || this.pullJob !== null || this.released.size > 0;
 	}
 
 	/** Wait until no download runs. Aborting stops the wait, not the download. */
 	async idle(signal?: AbortSignal, withPull = true): Promise<void> {
-		while (this.released.size > 0 || (withPull && this.pullJob)) {
+		while (this.released.size > 0 || this.activeDownload || (withPull && this.pullJob)) {
+			if (this.stopped || signal?.aborted) throw abortError();
 			const running = [...this.released.values()];
+			if (this.activeDownload) running.push(this.activeDownload);
 			if (withPull && this.pullJob) running.push(this.pullJob);
 			await new Promise<void>((resolve, reject) => {
-				const onAbort = () => {
-					const e = new Error('qmd command aborted');
-					e.name = 'AbortError';
-					reject(e);
-				};
+				const onAbort = () => reject(abortError());
 				if (signal?.aborted) return onAbort();
 				signal?.addEventListener('abort', onAbort, { once: true });
 				void Promise.race(running).then(() => {
@@ -350,7 +379,7 @@ export class QmdModels {
 	pull(): Promise<void> {
 		if (this.stopped) return Promise.resolve();
 		if (!this.pullJob) {
-			this.pullJob = this.runPull().finally(() => {
+			this.pullJob = Promise.resolve().then(() => this.runPull()).finally(() => {
 				this.pullJob = null;
 				this.changed();
 			});
@@ -359,6 +388,7 @@ export class QmdModels {
 	}
 
 	private async runPull(): Promise<void> {
+		if (this.stopped) return;
 		this.state = 'pulling';
 		this.message = '';
 		this.changed();

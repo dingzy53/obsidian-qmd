@@ -167,13 +167,12 @@ export class QmdSearch {
 		const timeout = deepSearchTimeoutMs(s);
 		const fetch = opts.folder ? Math.min(200, limit * 8) : limit;
 		const specs = this.models.deepSearchModels();
-		const missing = this.models.states(specs).some((state) => !state.present);
-		// Two processes must not download the same model file at once.
-		if (missing) await this.models.idle(opts.signal);
-		const watch = this.models.watch(specs);
-		const raw = await this.cli('query', query.replace(/\s+/g, ' ').trim(), fetch, extra, opts.signal, timeout, {
-			keepAlive: () => watch.active(),
-			onRelease: (child) => this.models.release(child),
+		const raw = await this.models.withModels(specs, opts.signal, () => {
+			const watch = this.models.watch(specs);
+			return this.cli('query', query.replace(/\s+/g, ' ').trim(), fetch, extra, opts.signal, timeout, {
+				keepAlive: () => watch.active(),
+				onRelease: (child) => this.models.release(child),
+			});
 		});
 		return { results: this.finish(raw, false, opts.folder, limit), degraded: false };
 	}
@@ -189,7 +188,8 @@ export class QmdSearch {
 
 		const limit = this.getSettings().relatedResults;
 		const body = { searches: [{ type: 'vec', query: await this.digest(file) }], limit: limit + 1, rerank: false };
-		const res = await this.server.request<{ results: RawResult[] }>('POST', '/query', body, signal);
+		const res = await this.models.withEmbedding(signal, () =>
+			this.server.request<{ results: RawResult[] }>('POST', '/query', body, signal));
 		const results = res.results
 			.map((r) => this.toResult(r, true))
 			.filter((r) => r.path !== file.path)
@@ -213,7 +213,8 @@ export class QmdSearch {
 		if (vec) searches.push({ type: 'vec', query: vec });
 		// rerank must be sent explicitly: it defaults to on, which takes minutes on CPU.
 		const body = { searches, limit, rerank: false };
-		const res = await this.server.request<{ results: RawResult[] }>('POST', '/query', body, signal);
+		const res = await this.models.withEmbedding(signal, () =>
+			this.server.request<{ results: RawResult[] }>('POST', '/query', body, signal));
 		return res.results;
 	}
 

@@ -105,7 +105,8 @@ export class QmdServer {
 	constructor(
 		private runner: QmdRunner,
 		private getSettings: () => QmdSettings,
-		private storage?: ServerStorage
+		private storage?: ServerStorage,
+		private mayWarmUp: () => boolean = () => true
 	) {}
 
 	onChange(listener: () => void): () => void {
@@ -316,7 +317,7 @@ export class QmdServer {
 				this.port = port;
 				this.readySince = Date.now();
 				this.setState('ready');
-				void this.warmUp();
+				if (this.mayWarmUp()) void this.warmUp();
 				return 'ready';
 			}
 			await sleep(250);

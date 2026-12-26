@@ -128,6 +128,57 @@ describe("unload and one-off qmd commands", () => {
 	});
 });
 
+describe("model download ownership", () => {
+	it("reserves a download before spawning, serializes pull and releases canceled waiters", async () => {
+		found();
+		const events: string[] = [];
+		let finish!: () => void;
+		const first = models.withModels(models.deepSearchModels(), undefined, () => {
+			events.push("first");
+			return new Promise<void>((resolve) => { finish = resolve; });
+		});
+		expect(models.canWarmUp()).toBe(false);
+		const wait = new AbortController();
+		const ignored = expect(models.withEmbedding(wait.signal, async () => events.push("canceled"))).rejects.toThrow("aborted");
+		const second = models.withEmbedding(undefined, async () => events.push("second"));
+		const pull = models.pull();
+		wait.abort();
+		await advance(1000);
+		expect(events).toEqual(["first"]);
+		expect(qmd.job("pull")).toBeUndefined();
+		await ignored;
+		finish();
+		await first;
+		await advance(1000);
+		expect(qmd.job("pull")).toBeDefined();
+		expect(events).toEqual(["first"]);
+		qmd.job("pull")?.finish(0);
+		await Promise.all([second, pull]);
+		expect(events).toEqual(["first", "second"]);
+		expect(models.busy).toBe(false);
+	});
+
+	it("bounds a released download independently of an unlimited search", async () => {
+		found();
+		const abort = new AbortController();
+		const watch = models.watch(models.deepSearchModels());
+		const search = expect(runner.exec(["query"], {
+			signal: abort.signal, timeoutMs: 0,
+			keepAlive: () => watch.active(), onRelease: (child) => models.release(child),
+		})).rejects.toThrow("aborted");
+		await advance(1);
+		abort.abort();
+		await search;
+		expect(models.busy).toBe(true);
+		await advance(119000);
+		expect(qmd.live).toHaveLength(1);
+		await advance(2000);
+		await models.idle();
+		expect(qmd.live).toHaveLength(0);
+		expect(vi.getTimerCount()).toBe(0);
+	});
+});
+
 describe("QmdRunner.exec abort", () => {
 	it("while the spawn is pending stops the process", async () => {
 		const abort = new AbortController();

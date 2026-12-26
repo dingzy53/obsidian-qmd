@@ -77,6 +77,20 @@ describe("QmdServer start and stop", () => {
 		expect(qmd.children[0].signals).toEqual(["SIGINT"]);
 	});
 
+	it("cancels model warm-up immediately on interruption", async () => {
+		let signal: AbortSignal | undefined;
+		const request = vi.spyOn(server, "request");
+		request.mockImplementation((_method, path, _body, abort, _timeout, port = PORT) => {
+			if (path === "/health") return Promise.resolve({ status: qmd.answers(port) ? "ok" : "starting" });
+			signal = abort;
+			return new Promise((resolve) => abort?.addEventListener("abort", () => resolve({})));
+		});
+		await started();
+		void server.stop();
+		expect(signal?.aborted).toBe(true);
+		await advance(1000);
+	});
+
 	it("allows the full SQLite shutdown interval after launcher exit and clears the port", async () => {
 		qmd.timing.launcherExitMs = 10;
 		qmd.timing.serverExitMs = 5000;

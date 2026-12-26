@@ -2,6 +2,7 @@ import { ChildProcess } from 'child_process';
 import { Plugin } from 'obsidian';
 import { QmdSettings } from '../types';
 import { QmdRunner, stripAnsi } from './runner';
+import type { QmdModels } from './models';
 import { QmdSearch } from './search';
 import { QmdServer } from './server';
 
@@ -28,7 +29,8 @@ export class QmdIndexer {
 		private server: QmdServer,
 		private search: QmdSearch,
 		private getSettings: () => QmdSettings,
-		private saveSettings: () => Promise<void>
+		private saveSettings: () => Promise<void>,
+		private models?: QmdModels
 	) {}
 
 	onChange(listener: () => void): () => void {
@@ -166,7 +168,9 @@ export class QmdIndexer {
 			let embedded = false;
 			if (needsVectors && this.getSettings().embedOnRefresh) {
 				this.setState('embedding');
-				await this.stream(['embed']);
+				const embed = () => this.stream(['embed']);
+				if (this.models) await this.models.withEmbedding(undefined, embed);
+				else await embed();
 				embedded = true;
 			}
 

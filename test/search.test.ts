@@ -163,7 +163,7 @@ describe("QmdSearch symlink resolution (BUG-05)", () => {
 			const fakeFile = new TFile();
 			fakeFile.path = "Notes/Maxwell.md";
 			const app = { vault: { getFileByPath: (p: string) => (p === "Notes/Maxwell.md" ? fakeFile : null) } } as unknown as App;
-			const search = new QmdSearch(app, runner, server, config, {} as QmdModels, () => DEFAULT_SETTINGS, realVault);
+			const search = new QmdSearch(app, runner, server, config, { withEmbedding: (_signal, work) => work() } as QmdModels, () => DEFAULT_SETTINGS, realVault);
 
 			const outcome = await search.fast("gauss");
 			expect(outcome.results).toHaveLength(1);
