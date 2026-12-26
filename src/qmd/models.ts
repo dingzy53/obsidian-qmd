@@ -395,8 +395,13 @@ export class QmdModels {
 		try {
 			await this.idle(undefined, false);
 			if (this.stopped) return;
-			await seedMissingEtags(this.dir, this.allModels(), undefined, () => this.stopped);
-			if (this.stopped) return;
+			const specs = this.allModels();
+			// Once everything is present the user explicitly asked to check for
+			// updates. A remote ETag cannot prove the local copy is current.
+			if (this.states(specs).some((state) => !state.present)) {
+				await seedMissingEtags(this.dir, specs, undefined, () => this.stopped);
+				if (this.stopped) return;
+			}
 			const child = await this.runner.spawn(['pull']);
 			this.pullChild = child;
 			if (this.stopped) void this.runner.stop(child);
@@ -411,6 +416,7 @@ export class QmdModels {
 				child.once('close', resolve);
 			});
 			this.pullChild = null;
+			if (this.stopped) return;
 			if (code !== 0) {
 				const tail = stripAnsi(output).trim().split('\n').slice(-3).join(' ').trim();
 				throw new Error(tail || `qmd pull exited with code ${code}`);
@@ -418,6 +424,7 @@ export class QmdModels {
 			this.state = 'idle';
 		} catch (e) {
 			this.pullChild = null;
+			if (this.stopped) return;
 			this.state = 'error';
 			this.message = e instanceof Error ? e.message : String(e);
 		}
@@ -427,6 +434,8 @@ export class QmdModels {
 	stop(): void {
 		if (this.stopped) return;
 		this.stopped = true;
+		this.state = 'idle';
+		this.listeners.clear();
 		if (this.pullChild) void this.runner.stop(this.pullChild);
 		for (const child of this.released.keys()) void this.runner.stop(child);
 	}

@@ -1,4 +1,5 @@
 import * as fs from "fs";
+import * as obsidian from "obsidian";
 import * as os from "os";
 import * as path from "path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -156,6 +157,20 @@ describe("model download ownership", () => {
 		await Promise.all([second, pull]);
 		expect(events).toEqual(["first", "second"]);
 		expect(models.busy).toBe(false);
+	});
+
+	it("never stamps the latest ETag on existing models during an explicit update check", async () => {
+		found();
+		fs.mkdirSync(models.dir);
+		for (const model of models.allModels()) fs.writeFileSync(path.join(models.dir, model.file), "cached");
+		const head = vi.spyOn(obsidian, "requestUrl");
+		const pull = models.pull();
+		await advance(10);
+		expect(head).not.toHaveBeenCalled();
+		expect(qmd.job("pull")?.live).toBe(true);
+		qmd.job("pull")?.finish(0);
+		await pull;
+		expect(models.state).toBe("idle");
 	});
 
 	it("bounds a released download independently of an unlimited search", async () => {
