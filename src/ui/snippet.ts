@@ -14,41 +14,55 @@ const MAX_CHARS = 500;
 const MAX_LINE_CHARS = 600;
 const BLOCK_REACH = 14; // how far to stretch an excerpt to keep a $$ or code block whole
 
-type Block = { start: number; end: number; kind: 'math' | 'fence' };
+type Block = { start: number; end: number; mark: string; depth: number; closed: boolean };
 
-/** For every line inside a `$$ … $$` or fenced block, the block it belongs to. */
-function findBlocks(lines: string[]): (Block | undefined)[] {
+function unquote(line: string, limit = Infinity): { depth: number; content: string } {
+	let depth = 0;
+	const prefix = / {0,3}>[ \t]?/y;
+	let offset = 0;
+	while (depth < limit && prefix.test(line)) {
+		offset = prefix.lastIndex;
+		depth++;
+	}
+	return { depth, content: line.slice(offset) };
+}
+
+function togglesMath(text: string): boolean {
+	let open = false;
+	for (let i = 0; i < text.length - 1; i++) {
+		if (text[i] === '\\') i++;
+		else if (text[i] === '$' && text[i + 1] === '$') {
+			open = !open;
+			i++;
+		}
+	}
+	return open;
+}
+
+/** Read fences before flattening quotes so literal Markdown inside them survives. */
+function findBlocks(lines: string[], bodyStart: number): (Block | undefined)[] {
 	const owner = new Array<Block | undefined>(lines.length);
-	const close = (start: number, end: number, kind: Block['kind']) => {
-		const block = { start, end, kind };
-		for (let i = start; i <= end; i++) owner[i] = block;
-	};
-	let fence: string | null = null;
-	let inMath = false;
-	let open = 0;
-	for (let i = 0; i < lines.length; i++) {
-		const trimmed = lines[i].trim();
-		if (!inMath) {
-			// A backtick fence has no other backtick on its line: ```code``` is inline code.
-			const mark = /^(`{3,}(?!.*`)|~{3,})/.exec(trimmed)?.[1];
-			if (fence === null && mark) {
-				fence = mark;
-				open = i;
-				continue;
+	let open: Block | undefined;
+	for (let i = bodyStart; i < lines.length; i++) {
+		const { depth, content } = unquote(lines[i]);
+		if (open && depth < open.depth) open = undefined;
+		const trimmed = content.trim();
+		if (open) {
+			open.end = i;
+			owner[i] = open;
+			if (depth !== open.depth) continue;
+			const closed = open.mark === '$$' ? togglesMath(content)
+				: trimmed.length >= open.mark.length && trimmed.startsWith(open.mark) && /^(?:`+|~+)$/.test(trimmed);
+			if (closed) {
+				open.closed = true;
+				open = undefined;
 			}
-			if (fence !== null) {
-				if (mark && mark[0] === fence[0] && mark.length >= fence.length && trimmed === mark) {
-					close(open, i, 'fence');
-					fence = null;
-				}
-				continue;
-			}
+			continue;
 		}
-		if ((lines[i].match(/\$\$/g) ?? []).length % 2 === 1) {
-			if (inMath) close(open, i, 'math');
-			else open = i;
-			inMath = !inMath;
-		}
+		const run = /^(`{3,}|~{3,})/.exec(trimmed)?.[1];
+		if (run?.startsWith('`') && trimmed.slice(run.length).includes('`')) continue;
+		const mark = run ?? (togglesMath(content) ? '$$' : '');
+		if (mark) open = owner[i] = { start: i, end: i, mark, depth, closed: false };
 	}
 	return owner;
 }
@@ -88,8 +102,7 @@ function tidy(line: string): string {
 		.replace(/!\[([^\]]*)\]\(/g, '[$1](')
 		.replace(/%%.*?%%/g, '')
 		.replace(/\s\^[\w-]+\s*$/, '')
-		.replace(/^(\s*)#{1,6}\s+(.*?)\s*#*\s*$/, '$1**$2**')
-		.replace(/^(\s*(?:`{3,}(?!.*`)|~{3,})).*$/, '$1');
+		.replace(/^(\s*)#{1,6}\s+(.*?)\s*#*\s*$/, '$1**$2**');
 }
 
 /**
@@ -120,14 +133,21 @@ function drift(lines: string[], result: QmdResult): number {
 export async function buildExcerpt(app: App, result: QmdResult): Promise<Excerpt | null> {
 	const file = result.file;
 	if (!file) return null;
-	const raw = (await app.vault.cachedRead(file)).split('\n');
+	const raw = (await app.vault.cachedRead(file)).split(/\r?\n/);
 	const cache = app.metadataCache.getFileCache(file);
 	const last = raw.length - 1;
 	const bodyStart = cache?.frontmatterPosition ? cache.frontmatterPosition.end.line + 1 : 0;
 
 	let match = Math.min(last, Math.max(bodyStart, result.line - 1 + drift(raw, result)));
-	const lines = raw.map((line, i) => (i < bodyStart ? line : flatten(line)));
-	while (match < last && !lines[match].trim()) match++;
+	const owner = findBlocks(raw, bodyStart);
+	const lineAt = (i: number) => {
+		const block = owner[i];
+		if (!block) return flatten(raw[i]);
+		if (i === block.start && block.mark !== '$$') return block.mark; // remove plugin and language info
+		const text = unquote(raw[i], block.depth).content;
+		return i === block.end && !block.closed ? `${text}\n${block.mark}` : text;
+	};
+	while (match < last && !lineAt(match).trim()) match++;
 
 	let heading = '';
 	let headingLine = -1;
@@ -137,41 +157,45 @@ export async function buildExcerpt(app: App, result: QmdResult): Promise<Excerpt
 		headingLine = h.position.start.line;
 	}
 
-	const owner = findBlocks(lines);
 	let start = match;
 	// The heading is shown on its own row, so the excerpt starts below it.
 	if (start === headingLine && start < last) {
 		start++;
-		while (start < last && !lines[start].trim()) start++;
+		while (start < last && !lineAt(start).trim()) start++;
 	}
-	let opener = '';
 	const first = owner[start];
+	let opener = '';
 	if (first && first.start < start) {
-		if (first.kind === 'math' || start - first.start <= BLOCK_REACH) start = first.start;
-		else opener = '```'; // deep inside a long code block: show it from the match
+		if (start - first.start <= BLOCK_REACH) start = first.start;
+		else opener = first.mark;
 	}
 
 	let end = start;
 	let chars = 0;
 	let count = 0;
-	for (let i = start; i <= last && count < MAX_LINES && chars < MAX_CHARS; i++) {
+	for (let i = start; i <= last; i++) {
+		if (i > Math.max(start, match) && (count >= MAX_LINES || chars >= MAX_CHARS)) break;
 		end = i;
-		chars += lines[i].length;
-		if (lines[i].trim()) count++;
+		const line = lineAt(i);
+		chars += line.length;
+		if (line.trim() || owner[i]) count++;
 	}
 	let closer = '';
 	const tail = owner[end];
 	if (tail && tail.end > end) {
 		if (tail.end - end <= BLOCK_REACH) end = tail.end;
-		else closer = tail.kind === 'math' ? '$$' : '```';
+		else closer = tail.mark;
 	}
 
-	const body = lines
-		.slice(start, end + 1)
-		.map((line, i) => tidy(owner[start + i] ? line : truncate(line)))
-		// one blank line is a paragraph break; more is just empty space
-		.filter((line, i, all) => line.trim() || (i > 0 && all[i - 1].trim()));
-	const markdown = [opener, ...body, closer].filter((line, i, all) => line || (i > 0 && i < all.length - 1)).join('\n');
+	const body: string[] = [];
+	if (opener) body.push(opener);
+	for (let i = start; i <= end; i++) {
+		const text = lineAt(i);
+		if (owner[i]) body.push(text);
+		else if (text.trim() || body[body.length - 1]?.trim()) body.push(tidy(truncate(text)));
+	}
+	if (closer) body.push(closer);
+	const markdown = body.join('\n');
 	return { markdown: markdown.trim(), startLine: start, endLine: end, matchLine: match, heading };
 }
 
