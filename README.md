@@ -34,7 +34,9 @@ Search your [Obsidian](https://obsidian.md) vault with its own **[QMD](https://g
 - The first deep search downloads the query model (about 1.3 GB), and the reranker (about 640 MB) if *Rerank deep search* is on. The search box shows the progress, and the search waits for the download instead of timing out. Closing the search does not stop the download.
 - To download them ahead of time, use the **Search models** button in the settings, or run `qmd pull` in a terminal.
 
-**qmd installed with a Node version manager** (fnm, nvm, volta, asdf, mise): the plugin also looks in the manager's default folders. If the status bar still says it can't find qmd, set **Path to qmd** in the settings. On macOS, Obsidian started from the Dock or Finder doesn't get the `PATH` set in your shell profile.
+**qmd installed with a Node version manager** (fnm, nvm, Volta, asdf, mise, nodenv, n or pnpm): the plugin also looks in the manager's default folders. If the status bar still says it can't find qmd, set **Path to qmd** in the settings. On macOS, Obsidian started from the Dock or Finder doesn't get the `PATH` set in your shell profile.
+
+**Windows** supports a native `qmd.exe` or the standard npm package with Node.js on `Path`. For a custom installation, set **Path to qmd** to the packaged `qmd.js` or executable. Native Windows behavior still needs verification.
 
 ## Installation
 
@@ -73,9 +75,11 @@ You can also open the plugin's page: [community.obsidian.md/plugins/qmd-vault-se
 | Related notes | **Open related notes** | Notes semantically close to the note you are on. Follows the active note. |
 | Selection | **Search selected text** | Sends the selection to the search panel. |
 
-Each result shows the note name, its folder, the matched section and an excerpt taken from the note itself (math rendered, never cut mid-formula).
+Each result shows the note name, its folder, the matched section and an excerpt taken from the note itself (including math and fenced code).
 
 ![Quick search](docs/images/search.gif)
+
+Select **Cancel** during deep search to stop waiting. If a model is downloading, the plugin lets it finish in the background. A stalled background download stops after about two minutes without progress, including when the search timeout is disabled. Other downloads in this plugin instance wait their turn.
 
 **Keys in the search box**
 
@@ -101,7 +105,7 @@ The status bar item **qmd ●** shows the state (green ready, yellow starting or
 | Setting | Default | Notes |
 |---|---|---|
 | Index location | vault root | Folder that contains `.qmd`. The row below it shows the index status. |
-| Path to qmd | auto-detect | |
+| Path to qmd | auto-detect | Both path settings expand a leading `~` to your home folder. |
 | Excluded folders | none | Saved as `ignore` rules in `.qmd/index.yml`, so `qmd` run from a terminal follows them too. |
 | Refresh at startup | on | |
 | Refresh daily | on, 04:00 | First chance after that hour while Obsidian is open. |
@@ -114,21 +118,24 @@ The status bar item **qmd ●** shows the state (green ready, yellow starting or
 | Hover preview delay | 2 s | Sidebar panels. Ctrl/Cmd-hover previews at once. |
 | Rerank deep search | off | Minutes without a dedicated GPU. Shows *Rerank candidates* when on. |
 | Deep search timeout | 10 min (20 with rerank) | Minutes to wait before stopping a deep search (`0` for no limit). Raise or disable on low-RAM machines where loading the query model takes several minutes. |
-| Search models | button | Shows which models are downloaded and what the button will fetch. Missing models are downloaded via `qmd pull`; already-cached models are kept. Needs a network connection. |
+| Search models | button | Shows which models are downloaded and what the button will fetch. Downloads use `qmd pull`. **Check for updates** lets QMD check cached versions. Needs a network connection. |
 
 All settings appear in Obsidian's settings search.
 
 ## Privacy and security
 
-- **Network:** the plugin talks to the `qmd` server it starts itself, over HTTP on `localhost`. When you select the **Search models** download button in settings, the plugin also sends HTTP `HEAD` requests to `huggingface.co` for already-cached models that lack a `.etag` version file, so `qmd pull` does not re-download them; no vault content or personal data is sent. qmd itself downloads its models from Hugging Face the first time they are needed or when you run `qmd pull`; see the [qmd documentation](https://github.com/tobi/qmd).
-- **Files outside the vault:** the plugin runs the external `qmd` program, which you install yourself. To find it, the plugin looks in the usual install folders (`~/.local/bin`, `~/.bun/bin`, `~/.cargo/bin`, `/usr/local/bin`, `/opt/homebrew/bin`, `/usr/bin`, the default folders of fnm, nvm, volta, asdf and mise, and npm's global folder on Windows) and on `PATH`. qmd keeps its models and cache in your home directory. The plugin reads the names and sizes of the files in qmd's model folder to show download progress, and writes missing `.etag` sidecar files there before running `qmd pull` so cached models are not re-downloaded. If you set *Index location* to a folder outside the vault, the index is read from and written there.
-- **Running programs (`child_process`):** the plugin starts only the `qmd` binary, with fixed arguments and never through a shell: the search server, searches, `update`, `embed`, `status`, `cleanup` and `pull`, plus `which`/`where` to locate qmd and `ps` on macOS to verify an orphaned server PID before cleaning it up. Under Flatpak these run on the host through `flatpak-spawn --host`, because qmd is installed outside the sandbox.
-- **Direct file access (`fs`):** the index lives in a hidden `.qmd` folder, or outside the vault if you choose, which Obsidian's vault API does not reach. The plugin uses Node's `fs` only to read `.qmd/index.yml`, to rewrite its `ignore` list (see *Config file*), to check whether the qmd binary or `/.flatpak-info` exists, to list nvm's installed Node versions, to list qmd's model folder, and to write missing `.etag` sidecar files there before `qmd pull`. Notes are read through Obsidian's vault API.
-- **Config file:** excluding or including a folder, or renaming an excluded one, edits the `ignore` list in `.qmd/index.yml`. Nothing else in that file is changed.
-- **Clipboard:** the plugin only writes to the clipboard, never reads it. It writes a link to a note when you choose *Copy link* on a result, or when you insert a link with no note open.
+- The plugin sends searches and related-note excerpts to its own `qmd` server on `localhost`. QMD downloads models from Hugging Face when needed and during `qmd pull`. When models are missing and you choose **Download**, the plugin may send `HEAD` requests to `huggingface.co` for cached models without an ETag. These requests contain no note content.
+- The plugin uses Node's `child_process` to launch `qmd` for search, indexing, cleanup, status and model downloads. It passes queries as individual arguments. Under Flatpak it uses `flatpak-spawn --host`. On Windows it starts npm installations via `node.exe` and the packaged JavaScript entry point.
+- Lookup checks `PATH`, common system and user install folders, Homebrew, npm and Node version managers. On Unix the plugin can run `which`. It uses `fs` to check executable paths, list installed versions, detect Flatpak, read config and model metadata and write missing ETag files when downloading missing models.
+- The plugin remembers the process ID, port and project directory of a managed server. For orphan cleanup it checks the recorded process using `/proc/<pid>/cmdline` on Linux, `ps` on macOS or a local PowerShell `Get-CimInstance` query on Windows. Windows uses `taskkill /T` to stop the process tree. The plugin never adopts another running server.
+- Changing an exclusion edits the `ignore` list in `.qmd/index.yml`. The plugin stages changes beside the original file. QMD reads and updates the index in the configured project folder, which can be outside the vault.
+- Note content is read through Obsidian's vault API. **Copy link** and **Insert link** with no editable note use the clipboard. The plugin never reads the clipboard.
 - No telemetry, ads, accounts or payments.
 
 ## Limitations
+
+- Keep a backup of models before running `qmd pull` offline. Some QMD versions may remove a cached model if its version check fails.
+- Avoid editing `index.yml` simultaneously in multiple applications. The plugin checks for changes before replacing the file but does not share QMD's SQLite write lock.
 
 - `.qmd/index.sqlite` changes whenever the index is refreshed after notes changed. While the server runs, the newest writes sit in `index.sqlite-wal` and are folded into `index.sqlite` when the server stops or restarts.
 - A fused search draws on the top 20 keyword and top 20 semantic hits. With a folder filter the plugin tops the list up with a wider keyword search.
@@ -142,7 +149,9 @@ npm install
 npm run dev      # watch build
 npm run build    # type-check and bundle to main.js
 npm run lint     # the same eslint-plugin-obsidianmd rules the community-plugin review runs
+npm run lint:review
 npm test
+npm run test:e2e:fast
 QMD_PLUGIN_DIR=<vault>/.obsidian/plugins/qmd-vault-search npm run deploy   # build and copy into a vault
 ```
 
