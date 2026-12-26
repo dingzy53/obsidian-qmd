@@ -11,6 +11,7 @@ import {
 	renderMath,
 	TFile,
 } from 'obsidian';
+import { headingParts } from './heading';
 import { QmdResult } from '../types';
 import { insertIntoEditor, linkTo, openAtMatch } from '../utils';
 import { buildExcerpt, Excerpt, ExcerptCache } from './snippet';
@@ -227,15 +228,18 @@ export class ResultList {
 	/** Headings such as "Continuity of $f(x)$" would otherwise show raw LaTeX. */
 	private async typesetHeading(el: HTMLElement, heading: string): Promise<void> {
 		try {
+			const parts = headingParts(heading);
+			if (!parts.some((part) => part.math)) return;
 			await loadMathJax();
+			if (!el.isConnected) return;
 			el.setText('§ ');
-			heading.split(/\$([^$]+)\$/).forEach((part, i) => {
-				if (i % 2) el.append(renderMath(part, false));
-				else el.appendText(part);
-			});
+			for (const part of parts) {
+				if (part.math) el.append(renderMath(part.text, false));
+				else el.appendText(part.text);
+			}
 			await finishRenderMath();
 		} catch {
-			el.setText(`§ ${heading}`);
+			if (el.isConnected) el.setText(`§ ${heading}`);
 		}
 	}
 
