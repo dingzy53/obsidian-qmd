@@ -82,7 +82,7 @@ export class ResultList {
 			if (excerpt) this.excerpts.set(result, excerpt);
 			const row = fragment.createDiv({ cls: 'qmd-row' });
 			this.rows.push(row);
-			const snippetEl = this.fillRow(row, result, excerpt);
+			const snippetEl = this.fillRow(row, result, excerpt, i);
 			if (result.file && excerpt && snippetEl) {
 				const ready = this.host.excerpts.get(result.file, excerpt, snippetEl.doc);
 				if (ready) snippetEl.replaceChildren(...Array.from(ready.childNodes));
@@ -128,7 +128,7 @@ export class ResultList {
 		if (text) this.el.createDiv({ cls: 'qmd-empty', text });
 	}
 
-	private fillRow(row: HTMLElement, result: QmdResult, excerpt: Excerpt | null): HTMLElement | null {
+	private fillRow(row: HTMLElement, result: QmdResult, excerpt: Excerpt | null, index: number): HTMLElement | null {
 		const file = result.file;
 		const name = result.path.split('/').pop() ?? result.path;
 		row.createDiv({ cls: 'qmd-row-title', text: name.replace(/\.md$/i, '') });
@@ -176,7 +176,7 @@ export class ResultList {
 			});
 		};
 		row.onmousemove = (evt) => {
-			if (this.autoSelect) this.select(this.rows.indexOf(row), false);
+			if (this.autoSelect) this.select(index, false);
 			lastEvent = evt;
 			if (this.hoverTimer !== null && Keymap.isModEvent(evt)) preview(evt);
 		};
@@ -189,7 +189,7 @@ export class ResultList {
 					preview(evt);
 					return;
 				}
-				this.hoverTimer = window.setTimeout(() => {
+				this.hoverTimer = this.el.win.setTimeout(() => {
 					this.hoverTimer = null;
 					if (lastEvent && row.isConnected) preview(lastEvent);
 				}, delay);
@@ -212,7 +212,7 @@ export class ResultList {
 	}
 
 	private cancelHover(): void {
-		if (this.hoverTimer !== null) window.clearTimeout(this.hoverTimer);
+		if (this.hoverTimer !== null) this.el.win.clearTimeout(this.hoverTimer);
 		this.hoverTimer = null;
 	}
 
@@ -242,10 +242,7 @@ export class ResultList {
 		);
 		menu.addSeparator();
 		menu.addItem((item) =>
-			item.setTitle('Copy link').setIcon('link').onClick(() => {
-				void navigator.clipboard.writeText(linkTo(app, file));
-				new Notice('Link copied');
-			})
+			item.setTitle('Copy link').setIcon('link').onClick(() => this.copy(linkTo(app, file), 'Link copied'))
 		);
 		menu.addItem((item) =>
 			item.setTitle('Insert link into note').setIcon('text-cursor-input').onClick(() => this.insertLink(result))
@@ -263,7 +260,11 @@ export class ResultList {
 		const excerpt = this.excerpts.get(result);
 		const matchLine = excerpt?.matchLine ?? Math.max(0, result.line - 1);
 		this.host.onOpen?.(result);
-		await openAtMatch(this.host.app, result.file, matchLine, excerpt?.endLine ?? matchLine, pane);
+		try {
+			await openAtMatch(this.host.app, result.file, matchLine, excerpt?.endLine ?? matchLine, pane);
+		} catch (error) {
+			new Notice(`Could not open the note. ${error instanceof Error ? error.message : String(error)}`);
+		}
 	}
 
 	insertLink(result: QmdResult): void {
@@ -271,8 +272,16 @@ export class ResultList {
 		const link = linkTo(this.host.app, result.file);
 		this.host.onOpen?.(result);
 		if (!insertIntoEditor(this.host.app, link)) {
-			void navigator.clipboard.writeText(link);
-			new Notice('No note is open to insert into. Link copied instead.');
+			void this.copy(link, 'No editable note is open. Link copied.');
+		}
+	}
+
+	private async copy(link: string, message: string): Promise<void> {
+		try {
+			await this.el.win.navigator.clipboard.writeText(link);
+			new Notice(message);
+		} catch {
+			new Notice('Could not copy the link. Check clipboard access.');
 		}
 	}
 
