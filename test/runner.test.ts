@@ -69,7 +69,7 @@ describe("unload and one-off qmd commands", () => {
 		const closing = runner.dispose();
 		await advance(2999);
 		expect(qmd.children[0].signals).toEqual(["SIGINT"]);
-		await advance(10);
+		await advance(100);
 		await Promise.all([search, closing]);
 		expect(qmd.children[0].signals).toEqual(["SIGINT", "SIGKILL"]);
 		expect(qmd.live).toHaveLength(0);

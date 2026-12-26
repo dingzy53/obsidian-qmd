@@ -4,7 +4,7 @@ import * as http from 'http';
 import { QmdSettings } from '../types';
 import { realPath } from './config';
 import { QmdRunner, stripAnsi } from './runner';
-import { pidAlive, waitForExit } from './process';
+import { pidAlive, stopWindowsTree, waitForExit, windowsPidCommand } from './process';
 
 export type ServerState = 'stopped' | 'starting' | 'ready' | 'failed';
 
@@ -31,7 +31,11 @@ function alive(child: ChildProcess): boolean {
 }
 
 function signalPidGroup(pid: number, signal: NodeJS.Signals): boolean {
-	if (process.platform !== 'win32') {
+	if (process.platform === 'win32') {
+		stopWindowsTree(pid, signal);
+		return true;
+	}
+	if (pid > 0) {
 		try {
 			process.kill(-pid, signal);
 			return true;
@@ -48,6 +52,7 @@ function signalPidGroup(pid: number, signal: NodeJS.Signals): boolean {
 }
 
 async function readPidCommand(pid: number): Promise<string> {
+	if (process.platform === 'win32') return windowsPidCommand(pid);
 	if (process.platform === 'linux') {
 		try {
 			return fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').replace(/\0+/g, ' ').trim();
@@ -67,9 +72,9 @@ async function readPidCommand(pid: number): Promise<string> {
 
 /** True when a command line belongs to a `qmd mcp --http --port <port>` process we spawned. */
 export function isManagedQmdServerCommand(cmdline: string, port: number): boolean {
-	const normalized = cmdline.toLowerCase();
-	if (!normalized.includes('qmd') || !/\bmcp\b/.test(normalized) || !normalized.includes('--http')) return false;
-	const match = /--port(?:=|\s+)(\d+)/.exec(normalized);
+	if (!Number.isInteger(port) || port < 1 || port > 65535) return false;
+	const command = cmdline.trim().replace(/["']/g, '');
+	const match = /(?:^|[\\/\s])qmd(?:\.js|\.exe)?\s+mcp\s+--http\s+--port(?:=|\s+)(\d+)$/i.exec(command);
 	return match?.[1] === String(port);
 }
 
@@ -196,7 +201,7 @@ export class QmdServer {
 
 	/** Clear the record of this process, but not one written by a newer plugin instance or left by an orphan. */
 	private forget(child: ChildProcess): void {
-		if (this.storage?.load()?.pid === child.pid) this.storage?.save(null);
+		if (child.pid && !this.runner.isRunning(child) && this.storage?.load()?.pid === child.pid) this.storage.save(null);
 	}
 
 	private async doStop(child: ChildProcess | null): Promise<void> {
@@ -211,30 +216,46 @@ export class QmdServer {
 		await this.launch(generation);
 	}
 
-	private async reapOrphanedServer(): Promise<void> {
+	private async reapOrphanedServer(generation: number): Promise<void> {
 		const record = this.storage?.load();
-		if (!record || !Number.isInteger(record.pid) || record.pid <= 0) return;
+		if (!record || !Number.isSafeInteger(record.pid) || record.pid <= 0) return;
 		if (realPath(record.projectDir) !== realPath(this.runner.projectDir)) return;
+		const current = () => {
+			const saved = this.storage?.load();
+			return saved?.pid === record.pid && saved.port === record.port && saved.projectDir === record.projectDir;
+		};
 		if (!pidAlive(record.pid)) {
-			this.storage?.save(null);
+			if (current()) this.storage?.save(null);
 			return;
 		}
 		const cmd = await readPidCommand(record.pid);
+		if (generation !== this.generation || !current()) return;
 		if (!isManagedQmdServerCommand(cmd, record.port)) {
 			this.storage?.save(null);
 			return;
 		}
 		this.note(`reaping orphaned qmd server (pid ${record.pid}, port ${record.port})`);
 		signalPidGroup(record.pid, 'SIGINT');
-		for (let i = 0; i < 12 && pidAlive(record.pid); i++) await sleep(125);
-		if (pidAlive(record.pid)) signalPidGroup(record.pid, 'SIGKILL');
-		for (let i = 0; i < 16 && (await this.healthy(record.port)); i++) await sleep(125);
-		this.storage?.save(null);
+		const remains = () => pidAlive(record.pid) || (process.platform !== 'win32' && pidAlive(-record.pid));
+		const deadline = Date.now() + SERVER_GRACE_MS;
+		while (remains() && Date.now() < deadline) await sleep(125);
+		if (remains() && current()) {
+			// A PID may have been reused during the grace period. Check again before escalation.
+			if (pidAlive(record.pid)) {
+				const latest = await readPidCommand(record.pid);
+				if (current() && latest === cmd) signalPidGroup(record.pid, 'SIGKILL');
+			} else if (process.platform !== 'win32') {
+				// This was a verified process group. Never fall back to an unverified single PID.
+				try { process.kill(-record.pid, 'SIGKILL'); } catch { /* already gone */ }
+			}
+			for (let i = 0; i < 16 && remains(); i++) await sleep(125);
+		}
+		if (current() && !remains()) this.storage?.save(null);
 	}
 
 	private async launch(generation: number): Promise<void> {
 		this.setState('starting');
-		await this.reapOrphanedServer();
+		await this.reapOrphanedServer(generation);
 		if (generation !== this.generation) return;
 		const base = this.getSettings().serverPort;
 		for (let port = base; port < base + PORT_ATTEMPTS; port++) {

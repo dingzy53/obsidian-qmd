@@ -5,7 +5,7 @@ import * as path from 'path';
 import { QmdSettings } from '../types';
 import { expandHome, isFile, unixBins, versionManagerBins, windowsBins, windowsCommand } from './binary';
 import { parseCollections } from './config';
-import { running, waitForExit } from './process';
+import { running, stopWindowsTree, waitForExit } from './process';
 
 export interface QmdStatus {
 	indexPath: string;
@@ -305,7 +305,13 @@ export class QmdRunner {
 	 * reach the launcher and leave the real process running).
 	 */
 	kill(child: ChildProcess, signal: NodeJS.Signals = 'SIGINT'): void {
-		if (!this.isFlatpak() && child.pid && process.platform !== 'win32') {
+		if (process.platform === 'win32' && child.pid) {
+			if (this.isRunning(child)) stopWindowsTree(child.pid, signal, () => {
+				if (this.isRunning(child)) child.kill('SIGKILL');
+			});
+			return;
+		}
+		if (!this.isFlatpak() && child.pid) {
 			try {
 				process.kill(-child.pid, signal);
 				return;

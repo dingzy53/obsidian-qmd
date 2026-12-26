@@ -180,6 +180,9 @@ describe("isManagedQmdServerCommand (BUG-06)", () => {
 		expect(isManagedQmdServerCommand("node /Users/me/.nvm/bin/qmd mcp --http --port 8421", 8421)).toBe(true);
 		expect(isManagedQmdServerCommand("qmd mcp --http --port=8422", 8422)).toBe(true);
 		expect(isManagedQmdServerCommand("qmd mcp --http --port 8421", 8422)).toBe(false);
+		expect(isManagedQmdServerCommand('"C:\\Program Files\\node.exe" "C:\\QMD Path\\qmd.js" mcp --http --port 8421', 8421)).toBe(true);
+		expect(isManagedQmdServerCommand("node /qmd/other.js mcp --http --port 8421", 8421)).toBe(false);
+		expect(isManagedQmdServerCommand("qmd mcp --http --port 8421 --daemon", 8421)).toBe(false);
 		expect(isManagedQmdServerCommand("node server.js --port 8421", 8421)).toBe(false);
 	});
 });
