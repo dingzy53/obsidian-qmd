@@ -87,6 +87,14 @@ describe("unload and one-off qmd commands", () => {
 		expect(qmd.live).toHaveLength(0);
 	});
 
+	it("never launches against the global index when the config disappears during lookup", async () => {
+		const pending = expect(runner.exec(["status"])).rejects.toThrow("aborted");
+		fs.unlinkSync(path.join(dir, ".qmd", "index.yml"));
+		found();
+		await pending;
+		expect(qmd.children).toHaveLength(0);
+	});
+
 	it("starts nothing when the binary lookup ends after the unload", async () => {
 		const search = expect(runner.exec(["query", "x"])).rejects.toThrow("aborted");
 		await advance(10);

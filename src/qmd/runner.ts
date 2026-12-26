@@ -183,11 +183,17 @@ export class QmdRunner {
 	}
 
 	private async command(args: string[], watchBus = false) {
-		if (!this.configPath()) {
+		const dir = this.projectDir;
+		const configured = this.getSettings().qmdBinaryPath;
+		const config = this.configPath();
+		if (!config) {
 			throw new Error(`No .qmd/index.yml in ${this.projectDir}. Run "qmd init" and "qmd collection add ." there, or fix the index location.`);
 		}
 		const binary = await this.resolveBinary();
-		const dir = this.projectDir;
+		// A lookup can span a settings edit or deletion of the project config.
+		// Never launch into a different working directory or fall back to the global index.
+		if (this.disposed || dir !== this.projectDir || configured !== this.getSettings().qmdBinaryPath ||
+			config !== this.configPath()) throw abortError();
 		if (process.platform === 'win32') {
 			const { cmd, argv, env } = windowsCommand(binary, args, os.homedir(), process.env);
 			return { cmd, argv, options: { cwd: dir, env, windowsHide: true } };
