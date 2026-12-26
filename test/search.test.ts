@@ -203,6 +203,44 @@ describe("QmdSearch symlink resolution (BUG-05)", () => {
 	});
 });
 
+describe("result paths and related refresh", () => {
+	function fixture() {
+		const rootOf = vi.fn(() => "/vault");
+		const config = { reloadIfChanged: () => false, rootOf } as unknown as QmdConfig;
+		const request = vi.fn(async () => ({ results: [
+			{ file: "qmd://vault/..ideas.md" }, { file: "qmd://vault/Cafe%CC%81.md" }, { file: "qmd://vault/../outside.md" },
+		] }));
+		const server = { state: "ready", request } as unknown as QmdServer;
+		const lookup = vi.fn((name: string) => name === "..ideas.md" || name === "Café.md" ? { path: name } : null);
+		const app = {
+			vault: { getFileByPath: lookup, cachedRead: async () => "body" },
+			metadataCache: { getFileCache: () => null },
+		} as unknown as App;
+		const models = { withEmbedding: (_signal, work) => work() } as QmdModels;
+		const search = new QmdSearch(app, {} as QmdRunner, server, config, models, () => DEFAULT_SETTINGS, "/vault");
+		return { rootOf, request, lookup, search };
+	}
+
+	it("resolves normalized filenames once per root and rejects parent segments", async () => {
+		const { search, lookup, rootOf } = fixture();
+		const { results } = await search.fast("notes");
+		expect(results.map((r) => r.file?.path)).toEqual(["..ideas.md", "Café.md", undefined]);
+		expect(results[1].path).toBe("Café.md");
+		expect(lookup).not.toHaveBeenCalledWith("../outside.md");
+		expect(rootOf).toHaveBeenCalledOnce();
+	});
+
+	it("bypasses the related cache only for an explicit refresh", async () => {
+		const { request, search } = fixture();
+		const note = { path: "N.md", basename: "N", stat: { mtime: 0 } } as TFile;
+		await search.related(note);
+		await search.related(note);
+		expect(request).toHaveBeenCalledOnce();
+		await search.related(note, undefined, true);
+		expect(request).toHaveBeenCalledTimes(2);
+	});
+});
+
 describe("isManagedQmdServerCommand (BUG-06)", () => {
 	it("matches qmd mcp --http commands with the recorded port only", () => {
 		expect(isManagedQmdServerCommand("node /Users/me/.nvm/bin/qmd mcp --http --port 8421", 8421)).toBe(true);

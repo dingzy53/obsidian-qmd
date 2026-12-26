@@ -130,6 +130,7 @@ export function parseJsonArray(output: string): RawResult[] {
 
 export class QmdSearch {
 	private relatedCache = new Map<string, QmdResult[]>();
+	private revision = 0;
 
 	constructor(
 		private app: App,
@@ -141,16 +142,21 @@ export class QmdSearch {
 		private vaultPath: string
 	) {}
 
+	private resetRelated(): void {
+		this.revision++;
+		this.relatedCache.clear();
+	}
+
 	/** Forget everything derived from the index or its config. */
 	invalidate(): void {
 		this.config.reload();
-		this.relatedCache.clear();
+		this.resetRelated();
 	}
 
 	/** Keyword + vector search on the warm server (well under a second); keyword-only through the CLI otherwise. */
 	async fast(query: string, opts: SearchOptions = {}): Promise<SearchOutcome> {
 		this.assertUsable();
-		if (this.config.reloadIfChanged()) this.relatedCache.clear();
+		if (this.config.reloadIfChanged()) this.resetRelated();
 		const limit = opts.limit ?? this.getSettings().maxResults;
 		const lex = toLexQuery(query);
 		let results: QmdResult[] = [];
@@ -188,7 +194,7 @@ export class QmdSearch {
 	 */
 	async deep(query: string, opts: SearchOptions = {}): Promise<SearchOutcome> {
 		this.assertUsable();
-		if (this.config.reloadIfChanged()) this.relatedCache.clear();
+		if (this.config.reloadIfChanged()) this.resetRelated();
 		const limit = opts.limit ?? this.getSettings().maxResults;
 		const s = this.getSettings();
 		const extra = s.deepRerank ? ['-C', String(s.candidateLimit)] : ['--no-rerank'];
@@ -206,23 +212,29 @@ export class QmdSearch {
 	}
 
 	/** Notes semantically close to `file`. Needs the server: a CLI vector search takes 10+ s. */
-	async related(file: TFile, signal?: AbortSignal): Promise<QmdResult[]> {
+	async related(file: TFile, signal?: AbortSignal, force = false): Promise<QmdResult[]> {
 		this.assertUsable();
-		if (this.config.reloadIfChanged()) this.relatedCache.clear();
+		if (this.config.reloadIfChanged()) this.resetRelated();
 		if (this.server.state !== 'ready') throw new Error('The qmd server is not running yet.');
-		const key = `${file.path}:${file.stat.mtime}`;
-		const cached = this.relatedCache.get(key);
-		if (cached) return cached;
-
 		const limit = this.getSettings().relatedResults;
+		const key = `${file.path}:${file.stat.mtime}:${limit}`;
+		const cached = this.relatedCache.get(key);
+		if (cached) {
+			this.relatedCache.delete(key);
+			if (!force) {
+				this.relatedCache.set(key, cached);
+				return cached;
+			}
+		}
+		const revision = this.revision;
 		const body = { searches: [{ type: 'vec', query: await this.digest(file) }], limit: limit + 1, rerank: false };
 		const res = await this.models.withEmbedding(signal, () =>
 			this.server.request<{ results: RawResult[] }>('POST', '/query', body, signal));
-		const results = res.results
-			.map((r) => this.toResult(r, true))
+		const results = this.toResults(res.results, true)
 			.filter((r) => r.path !== file.path)
 			.slice(0, limit);
 
+		if (signal?.aborted || revision !== this.revision) return results;
 		if (this.relatedCache.size >= 50) this.relatedCache.delete(this.relatedCache.keys().next().value as string);
 		this.relatedCache.set(key, results);
 		return results;
@@ -262,31 +274,46 @@ export class QmdSearch {
 	}
 
 	private finish(raw: RawResult[], encoded: boolean, folder: string | undefined, limit: number): QmdResult[] {
-		let results = raw.map((r) => this.toResult(r, encoded));
+		let results = this.toResults(raw, encoded);
 		const prefix = folder?.replace(/\/+$/, '');
 		if (prefix) results = results.filter((r) => r.path === prefix || r.path.startsWith(prefix + '/'));
 		return results.slice(0, limit);
 	}
 
+	private toResults(raw: RawResult[], encoded: boolean): QmdResult[] {
+		const vault = realPath(this.vaultPath);
+		const roots = new Map<string, string>();
+		return raw.map((row) => this.toResult(row, encoded, vault, roots));
+	}
+
 	/** `qmd://collection/path` (URL-encoded when it comes from the server) → a file in this vault. */
-	private toResult(raw: RawResult, encoded: boolean): QmdResult {
+	private toResult(raw: RawResult, encoded: boolean, realVault: string, roots: Map<string, string>): QmdResult {
 		let rest = raw.file.replace(/^qmd:\/\//, '');
 		if (encoded) rest = rest.split('/').map(safeDecode).join('/');
 		const slash = rest.indexOf('/');
 		const collection = slash < 0 ? rest : rest.slice(0, slash);
 		const inCollection = slash < 0 ? '' : rest.slice(slash + 1);
 
-		const realRoot = realPath(this.config.rootOf(collection));
-		const realVault = realPath(this.vaultPath);
+		let realRoot = roots.get(collection);
+		if (!realRoot) {
+			realRoot = realPath(this.config.rootOf(collection));
+			roots.set(collection, realRoot);
+		}
 		const absolute = path.resolve(realRoot, inCollection);
 		const relative = path.relative(realVault, absolute).split(path.sep).join('/');
-		const inVault = !!relative && !relative.startsWith('..') && !path.isAbsolute(relative);
-		const file = inVault ? this.app.vault.getFileByPath(relative) : null;
+		const inVault = !!relative && relative !== '..' && !relative.startsWith('../') && !path.isAbsolute(relative);
+		let file: TFile | null = null;
+		if (inVault) {
+			for (const candidate of new Set([relative, relative.normalize('NFC'), relative.normalize('NFD')])) {
+				file = this.app.vault.getFileByPath(candidate);
+				if (file) break;
+			}
+		}
 		const snippet = cleanSnippet(raw.snippet);
 
 		return {
 			file,
-			path: inVault ? relative : absolute,
+			path: file?.path ?? (inVault ? relative : absolute),
 			line: raw.line ?? 0,
 			title: raw.title ?? '',
 			score: raw.score ?? 0,
