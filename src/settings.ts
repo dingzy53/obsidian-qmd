@@ -1,7 +1,7 @@
 import { App, ButtonComponent, Notice, PluginSettingTab, Setting, SettingDefinitionItem } from 'obsidian';
 import { activeDownload, formatBytes, formatDownload, formatPullButton } from './qmd/models';
 import type QmdPlugin from './main';
-import { DEFAULT_SETTINGS, QmdSettings } from './types';
+import { DEFAULT_SETTINGS, QmdSettings, readSettings } from './types';
 import { FolderPicker } from './ui/folder-picker';
 
 /** Settings that change which qmd runs or how: the server is restarted after them. */
@@ -24,14 +24,13 @@ export class QmdSettingTab extends PluginSettingTab {
 
 	async setControlValue(key: string, value: unknown): Promise<void> {
 		const { plugin } = this;
-		const settings = plugin.settings as unknown as Record<string, unknown>;
+		if (!Object.hasOwn(DEFAULT_SETTINGS, key) || key === 'history' || key === 'lastIndexRun') return;
 		const fallback = DEFAULT_SETTINGS[key as keyof QmdSettings];
 		if (key === 'deepTimeoutMinutes') {
 			const text = typeof value === 'string' ? value.trim() : typeof value === 'number' ? String(value) : '';
-			plugin.settings.deepTimeoutMinutes = text === '' ? null : Number(text);
-		} else if (typeof fallback === 'number') settings[key] = Number(value);
-		else if (typeof value === 'string') settings[key] = value.trim();
-		else settings[key] = value;
+			value = text === '' ? null : Number(text);
+		} else if (typeof fallback === 'number') value = Number(value);
+		plugin.settings = readSettings({ ...plugin.settings, [key]: value });
 
 		if (key === 'relatedResults') plugin.search.invalidate();
 		await plugin.saveSettings(RECONFIGURE.has(key));

@@ -6,14 +6,13 @@ import { QmdRunner } from './qmd/runner';
 import { QmdSearch } from './qmd/search';
 import { QmdServer, type ManagedServerRecord } from './qmd/server';
 import { QmdSettingTab } from './settings';
-import { DEFAULT_SETTINGS, QmdSettings } from './types';
+import { HISTORY_SIZE, QmdSettings, readSettings } from './types';
 import { QmdRelatedView, VIEW_TYPE_RELATED } from './ui/related-view';
 import { HOVER_SOURCE } from './ui/result-list';
 import { ExcerptCache } from './ui/snippet';
 import { QmdSearchModal } from './ui/search-modal';
 import { QmdSearchView, VIEW_TYPE_SEARCH } from './ui/search-view';
 
-const HISTORY_SIZE = 20;
 const SERVER_STORAGE_KEY = 'qmd-vault-search-server';
 
 function isServerRecord(value: unknown): value is ManagedServerRecord {
@@ -24,7 +23,8 @@ function isServerRecord(value: unknown): value is ManagedServerRecord {
 
 export default class QmdPlugin extends Plugin {
 	readonly excerpts = new ExcerptCache();
-	settings: QmdSettings = DEFAULT_SETTINGS;
+	settings: QmdSettings = readSettings(null);
+	private saving = Promise.resolve();
 	vaultPath = '';
 	runner!: QmdRunner;
 	config!: QmdConfig;
@@ -213,13 +213,17 @@ export default class QmdPlugin extends Plugin {
 	}
 
 	async loadSettings(): Promise<void> {
-		const saved = (await this.loadData()) as Partial<QmdSettings> | null;
-		this.settings = { ...DEFAULT_SETTINGS, ...saved };
+		this.settings = readSettings(await this.loadData());
 	}
 
 	async saveSettings(reconfigure = false): Promise<void> {
 		if (reconfigure) this.configCheck?.abort();
-		await this.saveData(this.settings);
+		const snapshot = readSettings(this.settings);
+		this.saving = this.saving.then(() => this.saveData(snapshot)).catch((error: unknown) => {
+			console.error('[qmd-vault-search] Could not save preferences.', error);
+			if (!this.unloaded) new Notice('Could not save search preferences.');
+		});
+		await this.saving;
 		if (reconfigure && !this.unloaded) this.reconfigure();
 	}
 

@@ -1,7 +1,7 @@
 import type { App, PluginManifest } from "obsidian";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import QmdPlugin from "../src/main";
-import type { QmdSettings } from "../src/types";
+import { DEFAULT_SETTINGS, readSettings, type QmdSettings } from "../src/types";
 import { advance, FakeQmd, setupFakes, teardownFakes } from "./fake-qmd";
 
 let qmd: FakeQmd;
@@ -32,6 +32,32 @@ function loaded(): void {
 }
 
 const start = () => (plugin as unknown as { start(): Promise<void> }).start();
+
+it("validates saved ports, flags and history while preserving an unlimited timeout", () => {
+	const settings = readSettings({ serverPort: 0, deepTimeoutMinutes: 0, history: ["one", 23, null, ""], dailyHour: 50, deepRerank: "false" });
+	expect(settings.serverPort).toBe(DEFAULT_SETTINGS.serverPort);
+	expect(settings.dailyHour).toBe(DEFAULT_SETTINGS.dailyHour);
+	expect(settings.deepTimeoutMinutes).toBe(0);
+	expect(settings.deepRerank).toBe(false);
+	expect(settings.history).toEqual(["one"]);
+});
+
+it("saves independent snapshots in the order the user edited them", async () => {
+	const writes: string[][] = [];
+	plugin.saveData = async (value: QmdSettings) => {
+		writes.push(value.history);
+		await new Promise((resolve) => window.setTimeout(resolve, 100));
+	};
+	plugin.settings.history.push("first");
+	const first = plugin.saveSettings();
+	plugin.settings.history.push("second");
+	const second = plugin.saveSettings();
+	await advance(10);
+	expect(writes).toEqual([["first"]]);
+	await advance(200);
+	await Promise.all([first, second]);
+	expect(writes).toEqual([["first"], ["first", "second"]]);
+});
 
 describe("QmdPlugin unload", () => {
 	it("starts the server and the schedule when it stays loaded", async () => {
