@@ -4,6 +4,7 @@ import * as http from 'http';
 import { QmdSettings } from '../types';
 import { realPath } from './config';
 import { QmdRunner, stripAnsi } from './runner';
+import { pidAlive, waitForExit } from './process';
 
 export type ServerState = 'stopped' | 'starting' | 'ready' | 'failed';
 
@@ -18,6 +19,7 @@ export interface ServerStorage {
 	save(record: ManagedServerRecord | null): void;
 }
 
+const SERVER_GRACE_MS = 5500;
 const PORT_ATTEMPTS = 6;
 const LOG_LINES = 50;
 const MAX_AUTO_RESTARTS = 3;
@@ -26,15 +28,6 @@ const sleep = (ms: number) => new Promise<void>((resolve) => window.setTimeout(r
 
 function alive(child: ChildProcess): boolean {
 	return child.exitCode === null && child.signalCode === null;
-}
-
-function pidAlive(pid: number): boolean {
-	try {
-		process.kill(pid, 0);
-		return true;
-	} catch {
-		return false;
-	}
 }
 
 function signalPidGroup(pid: number, signal: NodeJS.Signals): boolean {
@@ -90,6 +83,8 @@ export class QmdServer {
 	readonly log: string[] = [];
 
 	private child: ChildProcess | null = null;
+	private closed = new WeakSet<ChildProcess>();
+	private warmAbort: AbortController | null = null;
 	/** Whether the server should be on: what the last start(), restart() or stop() asked for. */
 	private wanted = false;
 	/** Raised by whatever overtakes a start; an older start then does nothing more. */
@@ -179,6 +174,8 @@ export class QmdServer {
 	 */
 	private interrupt(): ChildProcess | null {
 		this.generation++;
+		this.warmAbort?.abort();
+		this.warmAbort = null;
 		this.clearRestart();
 		const child = this.child;
 		this.child = null;
@@ -191,14 +188,9 @@ export class QmdServer {
 		this.restartTimer = null;
 	}
 
-	/** Give a process that got SIGINT time to exit, then make sure its whole group is gone. */
+	/** Wait for the actual server and its pipes, even after the launcher exits. */
 	private async reap(child: ChildProcess): Promise<void> {
-		const exited = new Promise<void>((resolve) => {
-			if (!alive(child)) resolve();
-			else child.once('exit', () => resolve());
-		});
-		await Promise.race([exited, sleep(3000)]);
-		this.runner.kill(child, 'SIGKILL');
+		await waitForExit(this.runner, child, SERVER_GRACE_MS, () => this.closed.has(child));
 		this.forget(child);
 	}
 
@@ -209,9 +201,7 @@ export class QmdServer {
 
 	private async doStop(child: ChildProcess | null): Promise<void> {
 		if (child) await this.reap(child);
-		// The server closes its database after the launcher has gone; wait until the port
-		// is really free, so a restart never overlaps with (or mistakes) the old process.
-		for (let i = 0; i < 40 && this.port && (await this.healthy(this.port)); i++) await sleep(125);
+		this.port = 0;
 		this.setState('stopped');
 	}
 
@@ -245,6 +235,7 @@ export class QmdServer {
 	private async launch(generation: number): Promise<void> {
 		this.setState('starting');
 		await this.reapOrphanedServer();
+		if (generation !== this.generation) return;
 		const base = this.getSettings().serverPort;
 		for (let port = base; port < base + PORT_ATTEMPTS; port++) {
 			// Never adopt a server we did not start: it may be serving a different index.
@@ -271,23 +262,30 @@ export class QmdServer {
 			this.note(e instanceof Error ? e.message : String(e));
 			return 'failed';
 		}
-		this.child = child;
-		if (child.pid && !this.runner.isFlatpak()) {
-			this.storage?.save({ pid: child.pid, port, projectDir: realPath(this.runner.projectDir) });
-		}
 		let portBusy = false;
 		// The server logs every request; the pipes must be read or they fill up and block it.
 		const drain = (data: Buffer) => {
 			for (const line of stripAnsi(data.toString('utf8')).split('\n')) {
 				if (!line.trim()) continue;
-				if (line.includes('already in use')) portBusy = true;
+				if (/already in use|EADDRINUSE/i.test(line)) portBusy = true;
 				this.note(line.trim());
 			}
 		};
 		child.stdout?.on('data', drain);
 		child.stderr?.on('data', drain);
 		child.on('error', (e) => this.note(`spawn error: ${e.message}`));
-		child.on('exit', (code, signal) => this.onExit(child, code, signal));
+		child.once('close', () => this.closed.add(child));
+		child.once('exit', (code, signal) => this.onExit(child, code, signal));
+		if (this.disposed || generation !== this.generation) {
+			// A newer instance may already own the PID record.
+			this.runner.kill(child, 'SIGINT');
+			await this.reap(child);
+			return 'failed';
+		}
+		this.child = child;
+		if (child.pid && !this.runner.isFlatpak()) {
+			this.storage?.save({ pid: child.pid, port, projectDir: realPath(this.runner.projectDir) });
+		}
 
 		const deadline = Date.now() + 30000;
 		while (Date.now() < deadline && alive(child) && generation === this.generation) {
@@ -302,23 +300,24 @@ export class QmdServer {
 			}
 			await sleep(250);
 		}
-		// Not signalled yet: the launch failed, or it was interrupted while the spawn above was
-		// pending, when interrupt() could not see this child.
+		// A concurrent stop owns the interrupted launch and waits for it in doStop().
 		if (this.child === child) {
 			this.child = null;
 			this.runner.kill(child, 'SIGINT');
+			await this.reap(child);
 		}
-		await this.reap(child);
 		return portBusy ? 'busy' : 'failed';
 	}
 
 	private onExit(child: ChildProcess, code: number | null, signal: string | null): void {
-		if (this.child !== child) return;
+		// During startup, spawnOn owns cleanup and needs the final stderr chunk.
+		if (this.child !== child || this.state !== 'ready') return;
 		this.child = null;
-		// The launcher can die alone and leave the real server running with nobody to stop it.
-		this.runner.kill(child, 'SIGKILL');
-		this.forget(child);
-		if (this.state !== 'ready') return;
+		this.port = 0;
+		this.warmAbort?.abort();
+		// A launcher can die alone. Serialize the remaining cleanup before any restart.
+		this.runner.kill(child, 'SIGINT');
+		void this.enqueue(() => this.reap(child));
 
 		this.note(`server exited (${signal ?? code})`);
 		if (Date.now() - this.readySince > 5 * 60 * 1000) this.autoRestarts = 0;
@@ -346,7 +345,12 @@ export class QmdServer {
 	/** The embedding model loads on the first vector query (~3 s); pay that before the user searches. */
 	private async warmUp(): Promise<void> {
 		const body = { searches: [{ type: 'vec', query: 'warm up' }], limit: 1, rerank: false };
-		await this.request('POST', '/query', body, undefined, 120000).catch(() => undefined);
+		const controller = this.warmAbort = new AbortController();
+		try {
+			await this.request('POST', '/query', body, controller.signal, 120000).catch(() => undefined);
+		} finally {
+			if (this.warmAbort === controller) this.warmAbort = null;
+		}
 	}
 
 	/**

@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { QmdServer } from "../src/qmd/server";
 import { advance, FakeQmd, PORT, setupFakes, teardownFakes } from "./fake-qmd";
 
@@ -77,6 +77,46 @@ describe("QmdServer start and stop", () => {
 		expect(qmd.children[0].signals).toEqual(["SIGINT"]);
 	});
 
+	it("allows the full SQLite shutdown interval after launcher exit and clears the port", async () => {
+		qmd.timing.launcherExitMs = 10;
+		qmd.timing.serverExitMs = 5000;
+		await started();
+		const stopped = server.stop();
+		await advance(4900);
+		expect(qmd.liveServers).toHaveLength(1);
+		await advance(200);
+		await stopped;
+		expect(qmd.children[0].signals).toEqual(["SIGINT"]);
+		expect(server.port).toBe(0);
+		expect(vi.getTimerCount()).toBe(0);
+	});
+
+	it("does not overwrite the new record when disabled during spawn", async () => {
+		qmd.timing.spawnMs = 500;
+		void server.start();
+		await advance(100);
+		void server.dispose();
+		const next = qmd.record = { pid: 7770000, port: PORT + 1, projectDir: "/vault" };
+		await advance(2000);
+		expect(qmd.record).toBe(next);
+		expect(qmd.liveServers).toHaveLength(0);
+	});
+
+	it("waits for final port-busy diagnostics after launcher exit", async () => {
+		void server.start();
+		await advance(10);
+		const child = qmd.children[0];
+		child.live = false;
+		child.exitCode = 1;
+		child.emit("exit", 1, null);
+		await advance(300);
+		child.stderr.emit("data", Buffer.from("listen EADDRINUSE"));
+		child.emit("close", 1, null);
+		await advance(1500);
+		expect(server.port).toBe(PORT + 1);
+		expect(server.state).toBe("ready");
+	});
+
 	it("stop() still sends SIGKILL to the group when the launcher exits first", async () => {
 		qmd.timing.launcherExitMs = 10;
 		qmd.timing.serverExitMs = 1e9;
@@ -92,7 +132,7 @@ describe("QmdServer start and stop", () => {
 		qmd.ignoreSigint = true;
 		await started();
 		const stopped = server.stop();
-		await advance(2900);
+		await advance(5400);
 		expect(qmd.children[0].signals).toEqual(["SIGINT"]);
 		await advance(1000);
 		await stopped;
@@ -342,7 +382,7 @@ describe("QmdServer.dispose()", () => {
 		await advance(SETTLE);
 		expect(server.state).toBe("stopped");
 		expect(qmd.children).toHaveLength(1);
-		expect(qmd.children[0].signals).toEqual(["SIGINT", "SIGKILL"]);
+		expect(qmd.children[0].signals).toEqual(["SIGINT"]);
 		expect(qmd.live).toHaveLength(0);
 	});
 
