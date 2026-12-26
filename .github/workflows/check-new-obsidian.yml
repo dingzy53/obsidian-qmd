@@ -18,7 +18,9 @@ jobs:
           script: |
             const obsidianVersionsUrl =
               'https://raw.githubusercontent.com/jesse-r-s-hines/wdio-obsidian-service/HEAD/obsidian-versions.json';
-            const versions = await fetch(obsidianVersionsUrl).then((r) => r.json());
+            const result = await fetch(obsidianVersionsUrl);
+            if (!result.ok) throw new Error(`Could not fetch Obsidian versions (HTTP ${result.status})`);
+            const versions = await result.json();
             const lastObsidianUpdateTime = new Date(versions.metadata.timestamp);
             if (isNaN(lastObsidianUpdateTime.getTime())) {
               throw new Error('Failed to parse the Obsidian release timestamp');
@@ -37,7 +39,7 @@ jobs:
             });
             const testedSince = lastObsidianUpdateTime.getTime() + 15 * 60 * 1000;
             const runs = response.data.workflow_runs.filter(
-              (run) => new Date(run.created_at).getTime() >= testedSince,
+              (run) => run.conclusion !== 'cancelled' && new Date(run.created_at).getTime() >= testedSince,
             );
 
             const maxAttempts = 3;
