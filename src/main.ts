@@ -219,7 +219,7 @@ export default class QmdPlugin extends Plugin {
 	async openSearchView(query?: string): Promise<void> {
 		const leaf = await this.app.workspace.ensureSideLeaf(VIEW_TYPE_SEARCH, 'right', { active: true, reveal: true });
 		if (!(leaf.view instanceof QmdSearchView)) return;
-		if (query) leaf.view.pane?.setQuery(query);
+		if (query && leaf.view.pane) leaf.view.pane.setQuery(query, leaf.view.pane.folder);
 		leaf.view.focusInput();
 	}
 

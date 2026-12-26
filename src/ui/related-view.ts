@@ -101,7 +101,7 @@ export class QmdRelatedView extends ItemView implements HoverParent {
 		try {
 			const results = await this.plugin.search.related(file, abort.signal, force);
 			if (abort.signal.aborted) return;
-			await list.set(results, 'No related notes found.');
+			await list.set(results, 'No related notes found.', abort.signal);
 			if (!abort.signal.aborted) this.shownFor = key;
 		} catch (e) {
 			if (abort.signal.aborted || isAbort(e)) return;

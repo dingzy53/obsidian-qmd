@@ -63,11 +63,11 @@ export class ResultList {
 	}
 
 	/** Replace the rows. The old rows stay on screen until the new ones are ready. */
-	async set(results: QmdResult[], emptyText = 'No matching notes.'): Promise<void> {
+	async set(results: QmdResult[], emptyText = 'No matching notes.', signal?: AbortSignal): Promise<void> {
 		const generation = ++this.generation;
 		const { app } = this.host;
 		const excerpts = await Promise.all(results.map((r) => buildExcerpt(app, r).catch(() => null)));
-		if (generation !== this.generation) return;
+		if (generation !== this.generation || signal?.aborted) return;
 
 		this.cancelHover();
 		this.results = results;
@@ -136,7 +136,7 @@ export class ResultList {
 		if (!file) {
 			row.addClass('is-stale');
 			const info = row.createDiv({ cls: 'qmd-row-path', text: 'Not in the vault any more. ' });
-			const update = info.createEl('a', { text: 'Update index' });
+			const update = info.createEl('button', { text: 'Update index' });
 			update.onclick = (evt) => {
 				evt.stopPropagation();
 				this.host.onUpdateIndex();
@@ -153,6 +153,14 @@ export class ResultList {
 		const snippetEl = row.createDiv({ cls: 'qmd-row-snippet markdown-rendered' });
 		snippetEl.setText((excerpt?.markdown ?? result.snippet).trim());
 
+		row.setAttribute('role', 'button');
+		row.tabIndex = 0;
+		row.setAttribute('aria-label', `Open ${file.path}`);
+		row.onkeydown = (evt) => {
+			if (evt.target !== row || (evt.key !== 'Enter' && evt.key !== ' ')) return;
+			evt.preventDefault();
+			void this.open(result, Keymap.isModEvent(evt));
+		};
 		row.onclick = (evt) => void this.open(result, Keymap.isModEvent(evt));
 		row.onauxclick = (evt) => {
 			if (evt.button === 1) void this.open(result, 'tab');

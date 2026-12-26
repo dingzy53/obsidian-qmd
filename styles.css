@@ -33,6 +33,7 @@
 
 .qmd-filter-row {
 	display: flex;
+	flex-wrap: wrap;
 	align-items: center;
 	gap: 4px;
 	padding: 0 8px 6px 10px;
@@ -53,7 +54,7 @@
 }
 
 .qmd-filter-row input.qmd-folder {
-	flex: 1 1 0;
+	flex: 1 1 7em;
 	min-width: 0;
 	height: 22px;
 	padding: 0 4px;
@@ -92,7 +93,13 @@
 
 .qmd-status-text.is-error {
 	color: var(--text-error);
+}
+
+.qmd-status-text.is-busy,
+.qmd-status-text.is-error {
+	flex-basis: 100%;
 	white-space: normal;
+	overflow-wrap: anywhere;
 }
 
 /* --------------------------------------------------------------------------
@@ -113,6 +120,13 @@
 	padding: 6px 10px 7px;
 	border-bottom: 1px solid var(--background-modifier-border);
 	cursor: pointer;
+}
+
+.qmd-row:focus-visible,
+.qmd-pane input:focus-visible,
+.qmd-pane button:focus-visible {
+	outline: 2px solid var(--interactive-accent);
+	outline-offset: -2px;
 }
 
 .qmd-row:hover,
@@ -241,7 +255,12 @@
 	color: var(--text-faint);
 }
 
-.qmd-history-item {
+.qmd-pane button.qmd-history-item {
+	display: block;
+	width: 100%;
+	text-align: start;
+	background: transparent;
+	box-shadow: none;
 	padding: 4px 10px;
 	font-size: var(--font-ui-small);
 	color: var(--text-muted);
@@ -251,7 +270,7 @@
 	white-space: nowrap;
 }
 
-.qmd-history-item:hover {
+.qmd-pane button.qmd-history-item:hover {
 	background-color: var(--background-modifier-hover);
 	color: var(--text-normal);
 }

@@ -18,6 +18,17 @@ describe('QMD Vault Search E2E', function () {
 			{ timeout: 10000, timeoutMsg: 'Expected QMD search modal to open' },
 		);
 
+		const controls = await browser.execute(() => {
+			const modal = document.querySelector('.qmd-modal');
+			return [
+				modal?.querySelector('.qmd-query')?.getAttribute('aria-label'),
+				modal?.querySelector('.qmd-folder')?.getAttribute('aria-label'),
+				modal?.querySelector('button.qmd-deep-btn')?.getAttribute('aria-label'),
+				modal?.querySelector('.qmd-status-text')?.getAttribute('role'),
+			];
+		});
+		expect(controls).toEqual(['Search notes', 'Filter by folder', 'Deep search', 'status']);
+
 		await browser.execute(() => {
 			const closeBtn = document.querySelector<HTMLElement>('.modal-container .modal-close-button');
 			closeBtn?.click();
