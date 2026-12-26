@@ -48,6 +48,7 @@ export class QmdRelatedView extends ItemView implements HoverParent {
 			{
 				app: this.app,
 				component: this,
+				excerpts: this.plugin.excerpts,
 				hoverParent: this,
 				hoverDelay: () => this.plugin.settings.hoverDelayMs,
 				onUpdateIndex: () => void this.plugin.indexer.run(),

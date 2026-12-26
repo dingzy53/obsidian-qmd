@@ -13,7 +13,7 @@ import {
 } from 'obsidian';
 import { QmdResult } from '../types';
 import { insertIntoEditor, linkTo, openAtMatch } from '../utils';
-import { buildExcerpt, cachedExcerpt, Excerpt, renderExcerpt } from './snippet';
+import { buildExcerpt, Excerpt, ExcerptCache } from './snippet';
 
 export const HOVER_SOURCE = 'qmd-vault-search';
 
@@ -21,6 +21,7 @@ export interface ResultListHost {
 	app: App;
 	/** Owns the rendered markdown; unloaded with the surface. */
 	component: Component;
+	excerpts: ExcerptCache;
 	/** Set for sidebar views to enable hover page preview. */
 	hoverParent?: HoverParent;
 	/** Milliseconds to wait before the hover preview opens. */
@@ -50,7 +51,11 @@ export class ResultList {
 
 	constructor(private host: ResultListHost, readonly el: HTMLElement, private autoSelect = false) {
 		el.addClass('qmd-results');
-		host.component.register(() => this.cancelHover());
+		host.component.register(() => {
+			this.generation++;
+			this.cancelHover();
+			this.excerpts.clear();
+		});
 	}
 
 	get size(): number {
@@ -69,7 +74,7 @@ export class ResultList {
 		this.excerpts = new Map();
 		this.rows = [];
 		this.index = -1;
-		const fragment = createFragment();
+		const fragment = this.el.doc.createDocumentFragment();
 		const pending: { result: QmdResult; excerpt: Excerpt; snippetEl: HTMLElement }[] = [];
 
 		results.forEach((result, i) => {
@@ -79,7 +84,7 @@ export class ResultList {
 			this.rows.push(row);
 			const snippetEl = this.fillRow(row, result, excerpt);
 			if (result.file && excerpt && snippetEl) {
-				const ready = cachedExcerpt(result.file, excerpt);
+				const ready = this.host.excerpts.get(result.file, excerpt, snippetEl.doc);
 				if (ready) snippetEl.replaceChildren(...Array.from(ready.childNodes));
 				else pending.push({ result, excerpt, snippetEl });
 			}
@@ -102,9 +107,9 @@ export class ResultList {
 		for (const { result, excerpt, snippetEl } of pending) {
 			if (generation !== this.generation || !result.file) return;
 			try {
-				const node = await renderExcerpt(this.host.app, result.file, excerpt, this.host.component);
+				const node = await this.host.excerpts.render(this.host.app, result.file, excerpt, snippetEl.doc);
 				if (generation !== this.generation) return;
-				snippetEl.replaceChildren(...Array.from(node.childNodes));
+				if (node && snippetEl.isConnected) snippetEl.replaceChildren(...Array.from(node.childNodes));
 			} catch (e) {
 				console.warn('[qmd-vault-search] could not render excerpt:', e);
 			}
@@ -116,6 +121,7 @@ export class ResultList {
 		this.generation++;
 		this.cancelHover();
 		this.results = [];
+		this.excerpts.clear();
 		this.rows = [];
 		this.index = -1;
 		this.el.empty();

@@ -199,29 +199,63 @@ export async function buildExcerpt(app: App, result: QmdResult): Promise<Excerpt
 	return { markdown: markdown.trim(), startLine: start, endLine: end, matchLine: match, heading };
 }
 
-const rendered = new Map<string, HTMLElement>();
-let mathReady: Promise<void> | null = null;
-
 const cacheKey = (file: TFile, excerpt: Excerpt) =>
 	`${file.path}:${excerpt.startLine}:${excerpt.endLine}:${file.stat.mtime}`;
 
-/** An already rendered excerpt, if there is one, so a row can show it without a flash. */
-export function cachedExcerpt(file: TFile, excerpt: Excerpt): HTMLElement | null {
-	const node = rendered.get(cacheKey(file, excerpt));
-	return node ? (node.cloneNode(true) as HTMLElement) : null;
-}
+/** Per-plugin cache. Retain inert copies, never render children or pop-out documents. */
+export class ExcerptCache {
+	private rendered = new Map<string, HTMLElement>();
+	private snapshot: Document | null = null;
+	private mathReady: Promise<void> | null = null;
+	private active = new Set<Component>();
+	private disposed = false;
 
-/** Render an excerpt (markdown + math) off-screen and return a copy to place in a row. */
-export async function renderExcerpt(app: App, file: TFile, excerpt: Excerpt, component: Component): Promise<HTMLElement> {
-	const key = cacheKey(file, excerpt);
-	let node = rendered.get(key);
-	if (!node) {
-		await (mathReady ??= loadMathJax());
-		node = createDiv();
-		await MarkdownRenderer.render(app, excerpt.markdown, node, file.path, component);
-		await finishRenderMath();
-		if (rendered.size >= 300) rendered.delete(rendered.keys().next().value as string);
-		rendered.set(key, node);
+	dispose(): void {
+		this.disposed = true;
+		this.rendered.clear();
+		this.snapshot = null;
+		this.mathReady = null;
+		for (const component of this.active) component.unload();
+		this.active.clear();
 	}
-	return node.cloneNode(true) as HTMLElement;
+
+	get(file: TFile, excerpt: Excerpt, doc: Document): HTMLElement | null {
+		const key = cacheKey(file, excerpt);
+		const node = this.rendered.get(key);
+		if (!node) return null;
+		this.rendered.delete(key);
+		this.rendered.set(key, node);
+		return doc.importNode(node, true);
+	}
+
+	async render(app: App, file: TFile, excerpt: Excerpt, doc: Document): Promise<HTMLElement | null> {
+		if (this.disposed) return null;
+		const key = cacheKey(file, excerpt);
+		const cached = this.get(file, excerpt, doc);
+		if (cached) return cached;
+		if (excerpt.markdown.includes('$')) {
+			await (this.mathReady ??= loadMathJax().catch((error: unknown) => {
+				this.mathReady = null;
+				throw error;
+			}));
+		}
+		if (this.disposed) return null;
+		const component = new Component();
+		this.active.add(component);
+		try {
+			component.load();
+			const node = doc.createElement('div');
+			await MarkdownRenderer.render(app, excerpt.markdown, node, file.path, component);
+			if (this.disposed) return null;
+			await finishRenderMath();
+			if (this.disposed || key !== cacheKey(file, excerpt)) return null;
+			this.snapshot ??= doc.implementation.createHTMLDocument('');
+			const oldest = this.rendered.keys().next();
+			if (this.rendered.size >= 300 && !oldest.done) this.rendered.delete(oldest.value);
+			this.rendered.set(key, this.snapshot.importNode(node, true));
+			return doc.importNode(node, true);
+		} finally {
+			if (this.active.delete(component)) component.unload();
+		}
+	}
 }

@@ -67,6 +67,7 @@ export class SearchPane {
 			{
 				app: plugin.app,
 				component: opts.component,
+				excerpts: plugin.excerpts,
 				hoverParent: opts.hoverParent,
 				hoverDelay: () => plugin.settings.hoverDelayMs,
 				onOpen: () => {

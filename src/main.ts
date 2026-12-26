@@ -9,6 +9,7 @@ import { QmdSettingTab } from './settings';
 import { DEFAULT_SETTINGS, QmdSettings } from './types';
 import { QmdRelatedView, VIEW_TYPE_RELATED } from './ui/related-view';
 import { HOVER_SOURCE } from './ui/result-list';
+import { ExcerptCache } from './ui/snippet';
 import { QmdSearchModal } from './ui/search-modal';
 import { QmdSearchView, VIEW_TYPE_SEARCH } from './ui/search-view';
 
@@ -22,6 +23,7 @@ function isServerRecord(value: unknown): value is ManagedServerRecord {
 }
 
 export default class QmdPlugin extends Plugin {
+	readonly excerpts = new ExcerptCache();
 	settings: QmdSettings = DEFAULT_SETTINGS;
 	vaultPath = '';
 	runner!: QmdRunner;
@@ -169,6 +171,7 @@ export default class QmdPlugin extends Plugin {
 		this.unloaded = true;
 		this.reconfigure.cancel();
 		this.reindex.cancel();
+		this.excerpts.dispose();
 		if (!this.server) return Promise.resolve(); // disabled while onload() was still reading the settings
 		this.indexer.abort();
 		this.models.stop();
