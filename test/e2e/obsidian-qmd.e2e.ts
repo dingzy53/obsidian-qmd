@@ -27,7 +27,13 @@ describe('QMD Vault Search E2E', function () {
 				modal?.querySelector('.qmd-status-text')?.getAttribute('role'),
 			];
 		});
-		expect(controls).toEqual(['Search notes', 'Filter by folder', 'Deep search', 'status']);
+		expect(controls).toEqual([
+			'Search notes',
+			'Filter by folder',
+			// Obsidian's setTooltip replaces the icon button's aria-label with the full hint.
+			'Deep search: expand the query with the LLM (slow). Shift+Enter',
+			'status',
+		]);
 
 		await browser.execute(() => {
 			const closeBtn = document.querySelector<HTMLElement>('.modal-container .modal-close-button');
