@@ -55,12 +55,10 @@ export function toLexQuery(text: string): string {
 
 /** Vector queries reject lex syntax: drop quoted-phrase marks and whole negated terms. */
 export function toVecQuery(text: string): string {
-	return text
-		.replace(/(^|\s)-"[^"]*"/g, '$1')
-		.replace(/(^|\s)-[\w"]\S*/g, '$1')
-		.replace(/"/g, ' ')
-		.replace(/\s+/g, ' ')
-		.trim();
+	// Handle quoted content before unquoted negation, including numeric values and CLI flags.
+	const unquoted = text.replace(/(?:^|\s)-"[^"]*"|"([^"]*)"|(?:^|\s)-[\w"]\S*/g,
+		(_token, phrase: string | undefined) => phrase === undefined ? ' ' : ` ${phrase} `);
+	return proseToVecQuery(unquoted.replace(/"/g, ' '));
 }
 
 /** Note text as a vector query: list dashes and negative numbers must not read as negation. */
@@ -92,16 +90,47 @@ function safeDecode(segment: string): string {
 	}
 }
 
-function parseJsonArray(output: string): RawResult[] {
-	const first = output.indexOf('[');
-	const last = output.lastIndexOf(']');
-	if (first === -1 || last <= first) return [];
-	const parsed: unknown = JSON.parse(output.substring(first, last + 1));
-	return Array.isArray(parsed) ? (parsed as RawResult[]) : [];
+/** Keep JSON strings intact even if native libraries write bracketed messages to stdout. */
+export function parseJsonArray(output: string): RawResult[] {
+	const parse = (json: string): RawResult[] | null => {
+		try {
+			const value: unknown = JSON.parse(json);
+			if (!Array.isArray(value) || !value.every((item: unknown) =>
+				item !== null && typeof item === 'object' && 'file' in item && typeof item.file === 'string')) return null;
+			return value as RawResult[];
+		} catch {
+			return null;
+		}
+	};
+	const whole = parse(output.trim());
+	if (whole) return whole;
+	let start = -1;
+	let depth = 0;
+	let quoted = false;
+	for (let i = 0; i < output.length; i++) {
+		const c = output[i];
+		if (start === -1) {
+			if (c !== '[') continue;
+			let j = i + 1;
+			while (j < output.length && /\s/.test(output[j])) j++;
+			if (output[j] !== '{' && output[j] !== ']') continue;
+			start = i;
+			depth = 1;
+		} else if (quoted && c === '\\') i++;
+		else if (c === '"') quoted = !quoted;
+		else if (!quoted && c === '[') depth++;
+		else if (!quoted && c === ']' && --depth === 0) {
+			const items = parse(output.slice(start, i + 1));
+			if (items) return items;
+			start = -1;
+		}
+	}
+	return [];
 }
 
 export class QmdSearch {
 	private relatedCache = new Map<string, QmdResult[]>();
+	private revision = 0;
 
 	constructor(
 		private app: App,
@@ -113,16 +142,21 @@ export class QmdSearch {
 		private vaultPath: string
 	) {}
 
+	private resetRelated(): void {
+		this.revision++;
+		this.relatedCache.clear();
+	}
+
 	/** Forget everything derived from the index or its config. */
 	invalidate(): void {
 		this.config.reload();
-		this.relatedCache.clear();
+		this.resetRelated();
 	}
 
 	/** Keyword + vector search on the warm server (well under a second); keyword-only through the CLI otherwise. */
 	async fast(query: string, opts: SearchOptions = {}): Promise<SearchOutcome> {
 		this.assertUsable();
-		if (this.config.reloadIfChanged()) this.relatedCache.clear();
+		if (this.config.reloadIfChanged()) this.resetRelated();
 		const limit = opts.limit ?? this.getSettings().maxResults;
 		const lex = toLexQuery(query);
 		let results: QmdResult[] = [];
@@ -160,41 +194,47 @@ export class QmdSearch {
 	 */
 	async deep(query: string, opts: SearchOptions = {}): Promise<SearchOutcome> {
 		this.assertUsable();
-		if (this.config.reloadIfChanged()) this.relatedCache.clear();
+		if (this.config.reloadIfChanged()) this.resetRelated();
 		const limit = opts.limit ?? this.getSettings().maxResults;
 		const s = this.getSettings();
 		const extra = s.deepRerank ? ['-C', String(s.candidateLimit)] : ['--no-rerank'];
 		const timeout = deepSearchTimeoutMs(s);
 		const fetch = opts.folder ? Math.min(200, limit * 8) : limit;
 		const specs = this.models.deepSearchModels();
-		const missing = this.models.states(specs).some((state) => !state.present);
-		// Two processes must not download the same model file at once.
-		if (missing) await this.models.idle(opts.signal);
-		const watch = this.models.watch(specs);
-		const raw = await this.cli('query', query.replace(/\s+/g, ' ').trim(), fetch, extra, opts.signal, timeout, {
-			keepAlive: () => watch.active(),
-			onRelease: (child) => this.models.release(child),
+		const raw = await this.models.withModels(specs, opts.signal, () => {
+			const watch = this.models.watch(specs);
+			return this.cli('query', query.replace(/\s+/g, ' ').trim(), fetch, extra, opts.signal, timeout, {
+				keepAlive: () => watch.active(),
+				onRelease: (child) => this.models.release(child),
+			});
 		});
 		return { results: this.finish(raw, false, opts.folder, limit), degraded: false };
 	}
 
 	/** Notes semantically close to `file`. Needs the server: a CLI vector search takes 10+ s. */
-	async related(file: TFile, signal?: AbortSignal): Promise<QmdResult[]> {
+	async related(file: TFile, signal?: AbortSignal, force = false): Promise<QmdResult[]> {
 		this.assertUsable();
-		if (this.config.reloadIfChanged()) this.relatedCache.clear();
+		if (this.config.reloadIfChanged()) this.resetRelated();
 		if (this.server.state !== 'ready') throw new Error('The qmd server is not running yet.');
-		const key = `${file.path}:${file.stat.mtime}`;
-		const cached = this.relatedCache.get(key);
-		if (cached) return cached;
-
 		const limit = this.getSettings().relatedResults;
+		const key = `${file.path}:${file.stat.mtime}:${limit}`;
+		const cached = this.relatedCache.get(key);
+		if (cached) {
+			this.relatedCache.delete(key);
+			if (!force) {
+				this.relatedCache.set(key, cached);
+				return cached;
+			}
+		}
+		const revision = this.revision;
 		const body = { searches: [{ type: 'vec', query: await this.digest(file) }], limit: limit + 1, rerank: false };
-		const res = await this.server.request<{ results: RawResult[] }>('POST', '/query', body, signal);
-		const results = res.results
-			.map((r) => this.toResult(r, true))
+		const res = await this.models.withEmbedding(signal, () =>
+			this.server.request<{ results: RawResult[] }>('POST', '/query', body, signal));
+		const results = this.toResults(res.results, true)
 			.filter((r) => r.path !== file.path)
 			.slice(0, limit);
 
+		if (signal?.aborted || revision !== this.revision) return results;
 		if (this.relatedCache.size >= 50) this.relatedCache.delete(this.relatedCache.keys().next().value as string);
 		this.relatedCache.set(key, results);
 		return results;
@@ -211,9 +251,11 @@ export class QmdSearch {
 		const searches: { type: string; query: string }[] = [];
 		if (lex) searches.push({ type: 'lex', query: lex });
 		if (vec) searches.push({ type: 'vec', query: vec });
+		if (!searches.length) return [];
 		// rerank must be sent explicitly: it defaults to on, which takes minutes on CPU.
 		const body = { searches, limit, rerank: false };
-		const res = await this.server.request<{ results: RawResult[] }>('POST', '/query', body, signal);
+		const res = await this.models.withEmbedding(signal, () =>
+			this.server.request<{ results: RawResult[] }>('POST', '/query', body, signal));
 		return res.results;
 	}
 
@@ -232,31 +274,46 @@ export class QmdSearch {
 	}
 
 	private finish(raw: RawResult[], encoded: boolean, folder: string | undefined, limit: number): QmdResult[] {
-		let results = raw.map((r) => this.toResult(r, encoded));
+		let results = this.toResults(raw, encoded);
 		const prefix = folder?.replace(/\/+$/, '');
 		if (prefix) results = results.filter((r) => r.path === prefix || r.path.startsWith(prefix + '/'));
 		return results.slice(0, limit);
 	}
 
+	private toResults(raw: RawResult[], encoded: boolean): QmdResult[] {
+		const vault = realPath(this.vaultPath);
+		const roots = new Map<string, string>();
+		return raw.map((row) => this.toResult(row, encoded, vault, roots));
+	}
+
 	/** `qmd://collection/path` (URL-encoded when it comes from the server) → a file in this vault. */
-	private toResult(raw: RawResult, encoded: boolean): QmdResult {
+	private toResult(raw: RawResult, encoded: boolean, realVault: string, roots: Map<string, string>): QmdResult {
 		let rest = raw.file.replace(/^qmd:\/\//, '');
 		if (encoded) rest = rest.split('/').map(safeDecode).join('/');
 		const slash = rest.indexOf('/');
 		const collection = slash < 0 ? rest : rest.slice(0, slash);
 		const inCollection = slash < 0 ? '' : rest.slice(slash + 1);
 
-		const realRoot = realPath(this.config.rootOf(collection));
-		const realVault = realPath(this.vaultPath);
+		let realRoot = roots.get(collection);
+		if (!realRoot) {
+			realRoot = realPath(this.config.rootOf(collection));
+			roots.set(collection, realRoot);
+		}
 		const absolute = path.resolve(realRoot, inCollection);
 		const relative = path.relative(realVault, absolute).split(path.sep).join('/');
-		const inVault = !!relative && !relative.startsWith('..') && !path.isAbsolute(relative);
-		const file = inVault ? this.app.vault.getFileByPath(relative) : null;
+		const inVault = !!relative && relative !== '..' && !relative.startsWith('../') && !path.isAbsolute(relative);
+		let file: TFile | null = null;
+		if (inVault) {
+			for (const candidate of new Set([relative, relative.normalize('NFC'), relative.normalize('NFD')])) {
+				file = this.app.vault.getFileByPath(candidate);
+				if (file) break;
+			}
+		}
 		const snippet = cleanSnippet(raw.snippet);
 
 		return {
 			file,
-			path: inVault ? relative : absolute,
+			path: file?.path ?? (inVault ? relative : absolute),
 			line: raw.line ?? 0,
 			title: raw.title ?? '',
 			score: raw.score ?? 0,

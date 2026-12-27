@@ -1,4 +1,5 @@
 import * as fs from "fs";
+import * as obsidian from "obsidian";
 import * as os from "os";
 import * as path from "path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -23,7 +24,7 @@ let found: () => void;
 beforeEach(() => {
 	qmd = setupFakes();
 	spawned.start = (args) => {
-		const child = new FakeChild(args, qmd.timing, false);
+		const child = new FakeChild(args, qmd.timing, qmd.ignoreSigint);
 		qmd.children.push(child);
 		return child;
 	};
@@ -45,7 +46,7 @@ afterEach(() => {
 /** What onunload does with downloads and one-off commands. */
 function unload(): void {
 	models.stop();
-	runner.dispose();
+	void runner.dispose();
 }
 
 describe("unload and one-off qmd commands", () => {
@@ -59,6 +60,39 @@ describe("unload and one-off qmd commands", () => {
 		await advance(1000);
 		await search;
 		expect(qmd.live).toHaveLength(0);
+	});
+
+	it("escalates a stuck command at the deadline and waits for cleanup on quit", async () => {
+		found();
+		qmd.ignoreSigint = true;
+		const search = expect(runner.exec(["query", "x"])).rejects.toThrow("aborted");
+		await advance(1);
+		const closing = runner.dispose();
+		await advance(2999);
+		expect(qmd.children[0].signals).toEqual(["SIGINT"]);
+		await advance(100);
+		await Promise.all([search, closing]);
+		expect(qmd.children[0].signals).toEqual(["SIGINT", "SIGKILL"]);
+		expect(qmd.live).toHaveLength(0);
+	});
+
+	it("cancels when disposal wins between spawn and exec registering the child", async () => {
+		const child = new FakeChild(["query"], qmd.timing, false);
+		qmd.children.push(child);
+		vi.spyOn(runner, "spawn").mockResolvedValue(child as unknown as import("child_process").ChildProcess);
+		const search = expect(runner.exec(["query"])).rejects.toThrow("aborted");
+		void runner.dispose();
+		await advance(1000);
+		await search;
+		expect(qmd.live).toHaveLength(0);
+	});
+
+	it("never launches against the global index when the config disappears during lookup", async () => {
+		const pending = expect(runner.exec(["status"])).rejects.toThrow("aborted");
+		fs.unlinkSync(path.join(dir, ".qmd", "index.yml"));
+		found();
+		await pending;
+		expect(qmd.children).toHaveLength(0);
 	});
 
 	it("starts nothing when the binary lookup ends after the unload", async () => {
@@ -100,6 +134,71 @@ describe("unload and one-off qmd commands", () => {
 		await search;
 		expect(qmd.children[0].signals).toEqual(["SIGINT"]);
 		expect(qmd.live).toHaveLength(0);
+	});
+});
+
+describe("model download ownership", () => {
+	it("reserves a download before spawning, serializes pull and releases canceled waiters", async () => {
+		found();
+		const events: string[] = [];
+		let finish!: () => void;
+		const first = models.withModels(models.deepSearchModels(), undefined, () => {
+			events.push("first");
+			return new Promise<void>((resolve) => { finish = resolve; });
+		});
+		expect(models.canWarmUp()).toBe(false);
+		const wait = new AbortController();
+		const ignored = expect(models.withEmbedding(wait.signal, async () => events.push("canceled"))).rejects.toThrow("aborted");
+		const second = models.withEmbedding(undefined, async () => events.push("second"));
+		const pull = models.pull();
+		wait.abort();
+		await advance(1000);
+		expect(events).toEqual(["first"]);
+		expect(qmd.job("pull")).toBeUndefined();
+		await ignored;
+		finish();
+		await first;
+		await advance(1000);
+		expect(qmd.job("pull")).toBeDefined();
+		expect(events).toEqual(["first"]);
+		qmd.job("pull")?.finish(0);
+		await Promise.all([second, pull]);
+		expect(events).toEqual(["first", "second"]);
+		expect(models.busy).toBe(false);
+	});
+
+	it("never stamps the latest ETag on existing models during an explicit update check", async () => {
+		found();
+		fs.mkdirSync(models.dir);
+		for (const model of models.allModels()) fs.writeFileSync(path.join(models.dir, model.file), "cached");
+		const head = vi.spyOn(obsidian, "requestUrl");
+		const pull = models.pull();
+		await advance(10);
+		expect(head).not.toHaveBeenCalled();
+		expect(qmd.job("pull")?.live).toBe(true);
+		qmd.job("pull")?.finish(0);
+		await pull;
+		expect(models.state).toBe("idle");
+	});
+
+	it("bounds a released download independently of an unlimited search", async () => {
+		found();
+		const abort = new AbortController();
+		const watch = models.watch(models.deepSearchModels());
+		const search = expect(runner.exec(["query"], {
+			signal: abort.signal, timeoutMs: 0,
+			keepAlive: () => watch.active(), onRelease: (child) => models.release(child),
+		})).rejects.toThrow("aborted");
+		await advance(1);
+		abort.abort();
+		await search;
+		expect(models.busy).toBe(true);
+		await advance(119000);
+		expect(qmd.live).toHaveLength(1);
+		await advance(2000);
+		await models.idle();
+		expect(qmd.live).toHaveLength(0);
+		expect(vi.getTimerCount()).toBe(0);
 	});
 });
 

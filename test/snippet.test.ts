@@ -50,6 +50,32 @@ describe("buildExcerpt and fences", () => {
 		expect(markdown).toBe(`${mark}\na\nMATCH\n${mark}\nAfter`);
 	});
 
+	it("keeps code exactly as written, even when quoted or containing shorter fences", async () => {
+		const lines = ["> ````js", "> # MATCH", "> > prompt", "> ---", "> %%literal%%", "> ![[file]]", "> ```", "> ````"];
+		expect((await excerpt(lines)).markdown).toBe("````\n# MATCH\n> prompt\n---\n%%literal%%\n![[file]]\n```\n````");
+	});
+
+	it("keeps a literal prompt and markup inside display math", async () => {
+		const lines = ["$$", "# MATCH", "> x", "%%a%%", "$$"];
+		expect((await excerpt(lines)).markdown).toBe(lines.join("\n"));
+	});
+
+	it.each(["~~~", "````", "$$"])("uses the same %s marks around matches deep in long blocks", async (mark) => {
+		const { markdown } = await excerpt([mark, ...Array<string>(30).fill("a"), "MATCH", ...Array<string>(40).fill("b"), mark]);
+		expect(markdown.startsWith(mark + "\nMATCH")).toBe(true);
+		expect(markdown.endsWith("\n" + mark)).toBe(true);
+	});
+
+	it("includes matches past the normal excerpt limit after rewinding to the opener", async () => {
+		const { markdown } = await excerpt(["~~~", ...Array<string>(12).fill("a"), "# MATCH", "~~~"]);
+		expect(markdown).toContain("# MATCH");
+	});
+
+	it("closes an unterminated quoted block at its boundary", async () => {
+		const { markdown } = await excerpt(["> ~~~js", "> # MATCH", "# Heading"]);
+		expect(markdown).toBe("~~~\n# MATCH\n~~~\n**Heading**");
+	});
+
 	it("reads a tilde fence with a backtick in its info string as a fence", async () => {
 		const { markdown } = await excerpt(["Before", "~~~ a`b", "MATCH", "~~~", "After"]);
 		expect(markdown).toBe("~~~\nMATCH\n~~~\nAfter");

@@ -39,7 +39,7 @@ export class QmdRelatedView extends ItemView implements HoverParent {
 
 		const header = root.createDiv({ cls: 'qmd-related-header' });
 		this.relatedTitleEl = header.createDiv({ cls: 'qmd-related-title', text: 'Related notes' });
-		const refreshBtn = header.createDiv({ cls: 'clickable-icon' });
+		const refreshBtn = header.createEl('button', { cls: 'clickable-icon', attr: { 'aria-label': 'Refresh related notes' } });
 		setIcon(refreshBtn, 'refresh-cw');
 		setTooltip(refreshBtn, 'Refresh');
 		refreshBtn.onclick = () => void this.refresh(true);
@@ -48,6 +48,7 @@ export class QmdRelatedView extends ItemView implements HoverParent {
 			{
 				app: this.app,
 				component: this,
+				excerpts: this.plugin.excerpts,
 				hoverParent: this,
 				hoverDelay: () => this.plugin.settings.hoverDelayMs,
 				onUpdateIndex: () => void this.plugin.indexer.run(),
@@ -57,12 +58,21 @@ export class QmdRelatedView extends ItemView implements HoverParent {
 
 		this.registerEvent(this.app.workspace.on('file-open', () => this.schedule()));
 		this.registerEvent(this.app.workspace.on('active-leaf-change', () => this.schedule()));
-		this.register(this.plugin.server.onChange(() => this.schedule()));
+		this.register(this.plugin.server.onChange(() => {
+			this.shownFor = '';
+			this.schedule();
+		}));
 		void this.refresh();
 	}
 
 	async onClose(): Promise<void> {
+		this.schedule.cancel();
 		this.abort?.abort();
+		this.list?.message('');
+		this.list = null;
+		this.relatedTitleEl = null;
+		this.shownFor = '';
+		this.stale = false;
 	}
 
 	onResize(): void {
@@ -89,10 +99,10 @@ export class QmdRelatedView extends ItemView implements HoverParent {
 		const abort = (this.abort = new AbortController());
 		this.relatedTitleEl?.setText(`Related to ${file.basename}`);
 		try {
-			const results = await this.plugin.search.related(file, abort.signal);
+			const results = await this.plugin.search.related(file, abort.signal, force);
 			if (abort.signal.aborted) return;
-			await list.set(results, 'No related notes found.');
-			this.shownFor = key;
+			await list.set(results, 'No related notes found.', abort.signal);
+			if (!abort.signal.aborted) this.shownFor = key;
 		} catch (e) {
 			if (abort.signal.aborted || isAbort(e)) return;
 			this.shownFor = '';

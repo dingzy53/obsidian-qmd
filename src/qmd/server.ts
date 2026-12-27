@@ -4,6 +4,7 @@ import * as http from 'http';
 import { QmdSettings } from '../types';
 import { realPath } from './config';
 import { QmdRunner, stripAnsi } from './runner';
+import { pidAlive, stopWindowsTree, waitForExit, windowsPidCommand } from './process';
 
 export type ServerState = 'stopped' | 'starting' | 'ready' | 'failed';
 
@@ -18,6 +19,7 @@ export interface ServerStorage {
 	save(record: ManagedServerRecord | null): void;
 }
 
+const SERVER_GRACE_MS = 5500;
 const PORT_ATTEMPTS = 6;
 const LOG_LINES = 50;
 const MAX_AUTO_RESTARTS = 3;
@@ -28,17 +30,12 @@ function alive(child: ChildProcess): boolean {
 	return child.exitCode === null && child.signalCode === null;
 }
 
-function pidAlive(pid: number): boolean {
-	try {
-		process.kill(pid, 0);
-		return true;
-	} catch {
-		return false;
-	}
-}
-
 function signalPidGroup(pid: number, signal: NodeJS.Signals): boolean {
-	if (process.platform !== 'win32') {
+	if (process.platform === 'win32') {
+		stopWindowsTree(pid, signal);
+		return true;
+	}
+	if (pid > 0) {
 		try {
 			process.kill(-pid, signal);
 			return true;
@@ -55,6 +52,7 @@ function signalPidGroup(pid: number, signal: NodeJS.Signals): boolean {
 }
 
 async function readPidCommand(pid: number): Promise<string> {
+	if (process.platform === 'win32') return windowsPidCommand(pid);
 	if (process.platform === 'linux') {
 		try {
 			return fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').replace(/\0+/g, ' ').trim();
@@ -74,9 +72,9 @@ async function readPidCommand(pid: number): Promise<string> {
 
 /** True when a command line belongs to a `qmd mcp --http --port <port>` process we spawned. */
 export function isManagedQmdServerCommand(cmdline: string, port: number): boolean {
-	const normalized = cmdline.toLowerCase();
-	if (!normalized.includes('qmd') || !/\bmcp\b/.test(normalized) || !normalized.includes('--http')) return false;
-	const match = /--port(?:=|\s+)(\d+)/.exec(normalized);
+	if (!Number.isInteger(port) || port < 1 || port > 65535) return false;
+	const command = cmdline.trim().replace(/["']/g, '');
+	const match = /(?:^|[\\/\s])qmd(?:\.js|\.exe)?\s+mcp\s+--http\s+--port(?:=|\s+)(\d+)$/i.exec(command);
 	return match?.[1] === String(port);
 }
 
@@ -90,6 +88,8 @@ export class QmdServer {
 	readonly log: string[] = [];
 
 	private child: ChildProcess | null = null;
+	private closed = new WeakSet<ChildProcess>();
+	private warmAbort: AbortController | null = null;
 	/** Whether the server should be on: what the last start(), restart() or stop() asked for. */
 	private wanted = false;
 	/** Raised by whatever overtakes a start; an older start then does nothing more. */
@@ -105,7 +105,8 @@ export class QmdServer {
 	constructor(
 		private runner: QmdRunner,
 		private getSettings: () => QmdSettings,
-		private storage?: ServerStorage
+		private storage?: ServerStorage,
+		private mayWarmUp: () => boolean = () => true
 	) {}
 
 	onChange(listener: () => void): () => void {
@@ -179,6 +180,8 @@ export class QmdServer {
 	 */
 	private interrupt(): ChildProcess | null {
 		this.generation++;
+		this.warmAbort?.abort();
+		this.warmAbort = null;
 		this.clearRestart();
 		const child = this.child;
 		this.child = null;
@@ -191,27 +194,20 @@ export class QmdServer {
 		this.restartTimer = null;
 	}
 
-	/** Give a process that got SIGINT time to exit, then make sure its whole group is gone. */
+	/** Wait for the actual server and its pipes, even after the launcher exits. */
 	private async reap(child: ChildProcess): Promise<void> {
-		const exited = new Promise<void>((resolve) => {
-			if (!alive(child)) resolve();
-			else child.once('exit', () => resolve());
-		});
-		await Promise.race([exited, sleep(3000)]);
-		this.runner.kill(child, 'SIGKILL');
+		await waitForExit(this.runner, child, SERVER_GRACE_MS, () => this.closed.has(child));
 		this.forget(child);
 	}
 
 	/** Clear the record of this process, but not one written by a newer plugin instance or left by an orphan. */
 	private forget(child: ChildProcess): void {
-		if (this.storage?.load()?.pid === child.pid) this.storage?.save(null);
+		if (child.pid && !this.runner.isRunning(child) && this.storage?.load()?.pid === child.pid) this.storage.save(null);
 	}
 
 	private async doStop(child: ChildProcess | null): Promise<void> {
 		if (child) await this.reap(child);
-		// The server closes its database after the launcher has gone; wait until the port
-		// is really free, so a restart never overlaps with (or mistakes) the old process.
-		for (let i = 0; i < 40 && this.port && (await this.healthy(this.port)); i++) await sleep(125);
+		this.port = 0;
 		this.setState('stopped');
 	}
 
@@ -221,30 +217,47 @@ export class QmdServer {
 		await this.launch(generation);
 	}
 
-	private async reapOrphanedServer(): Promise<void> {
+	private async reapOrphanedServer(generation: number): Promise<void> {
 		const record = this.storage?.load();
-		if (!record || !Number.isInteger(record.pid) || record.pid <= 0) return;
+		if (!record || !Number.isSafeInteger(record.pid) || record.pid <= 0) return;
 		if (realPath(record.projectDir) !== realPath(this.runner.projectDir)) return;
+		const current = () => {
+			const saved = this.storage?.load();
+			return saved?.pid === record.pid && saved.port === record.port && saved.projectDir === record.projectDir;
+		};
 		if (!pidAlive(record.pid)) {
-			this.storage?.save(null);
+			if (current()) this.storage?.save(null);
 			return;
 		}
 		const cmd = await readPidCommand(record.pid);
+		if (generation !== this.generation || !current()) return;
 		if (!isManagedQmdServerCommand(cmd, record.port)) {
 			this.storage?.save(null);
 			return;
 		}
 		this.note(`reaping orphaned qmd server (pid ${record.pid}, port ${record.port})`);
 		signalPidGroup(record.pid, 'SIGINT');
-		for (let i = 0; i < 12 && pidAlive(record.pid); i++) await sleep(125);
-		if (pidAlive(record.pid)) signalPidGroup(record.pid, 'SIGKILL');
-		for (let i = 0; i < 16 && (await this.healthy(record.port)); i++) await sleep(125);
-		this.storage?.save(null);
+		const remains = () => pidAlive(record.pid) || (process.platform !== 'win32' && pidAlive(-record.pid));
+		const deadline = Date.now() + SERVER_GRACE_MS;
+		while (remains() && Date.now() < deadline) await sleep(125);
+		if (remains() && current()) {
+			// A PID may have been reused during the grace period. Check again before escalation.
+			if (pidAlive(record.pid)) {
+				const latest = await readPidCommand(record.pid);
+				if (current() && latest === cmd) signalPidGroup(record.pid, 'SIGKILL');
+			} else if (process.platform !== 'win32') {
+				// This was a verified process group. Never fall back to an unverified single PID.
+				try { process.kill(-record.pid, 'SIGKILL'); } catch { /* already gone */ }
+			}
+			for (let i = 0; i < 16 && remains(); i++) await sleep(125);
+		}
+		if (current() && !remains()) this.storage?.save(null);
 	}
 
 	private async launch(generation: number): Promise<void> {
 		this.setState('starting');
-		await this.reapOrphanedServer();
+		await this.reapOrphanedServer(generation);
+		if (generation !== this.generation) return;
 		const base = this.getSettings().serverPort;
 		for (let port = base; port < base + PORT_ATTEMPTS; port++) {
 			// Never adopt a server we did not start: it may be serving a different index.
@@ -271,23 +284,30 @@ export class QmdServer {
 			this.note(e instanceof Error ? e.message : String(e));
 			return 'failed';
 		}
-		this.child = child;
-		if (child.pid && !this.runner.isFlatpak()) {
-			this.storage?.save({ pid: child.pid, port, projectDir: realPath(this.runner.projectDir) });
-		}
 		let portBusy = false;
 		// The server logs every request; the pipes must be read or they fill up and block it.
 		const drain = (data: Buffer) => {
 			for (const line of stripAnsi(data.toString('utf8')).split('\n')) {
 				if (!line.trim()) continue;
-				if (line.includes('already in use')) portBusy = true;
+				if (/already in use|EADDRINUSE/i.test(line)) portBusy = true;
 				this.note(line.trim());
 			}
 		};
 		child.stdout?.on('data', drain);
 		child.stderr?.on('data', drain);
 		child.on('error', (e) => this.note(`spawn error: ${e.message}`));
-		child.on('exit', (code, signal) => this.onExit(child, code, signal));
+		child.once('close', () => this.closed.add(child));
+		child.once('exit', (code, signal) => this.onExit(child, code, signal));
+		if (this.disposed || generation !== this.generation) {
+			// A newer instance may already own the PID record.
+			this.runner.kill(child, 'SIGINT');
+			await this.reap(child);
+			return 'failed';
+		}
+		this.child = child;
+		if (child.pid && !this.runner.isFlatpak()) {
+			this.storage?.save({ pid: child.pid, port, projectDir: realPath(this.runner.projectDir) });
+		}
 
 		const deadline = Date.now() + 30000;
 		while (Date.now() < deadline && alive(child) && generation === this.generation) {
@@ -297,28 +317,29 @@ export class QmdServer {
 				this.port = port;
 				this.readySince = Date.now();
 				this.setState('ready');
-				void this.warmUp();
+				if (this.mayWarmUp()) void this.warmUp();
 				return 'ready';
 			}
 			await sleep(250);
 		}
-		// Not signalled yet: the launch failed, or it was interrupted while the spawn above was
-		// pending, when interrupt() could not see this child.
+		// A concurrent stop owns the interrupted launch and waits for it in doStop().
 		if (this.child === child) {
 			this.child = null;
 			this.runner.kill(child, 'SIGINT');
+			await this.reap(child);
 		}
-		await this.reap(child);
 		return portBusy ? 'busy' : 'failed';
 	}
 
 	private onExit(child: ChildProcess, code: number | null, signal: string | null): void {
-		if (this.child !== child) return;
+		// During startup, spawnOn owns cleanup and needs the final stderr chunk.
+		if (this.child !== child || this.state !== 'ready') return;
 		this.child = null;
-		// The launcher can die alone and leave the real server running with nobody to stop it.
-		this.runner.kill(child, 'SIGKILL');
-		this.forget(child);
-		if (this.state !== 'ready') return;
+		this.port = 0;
+		this.warmAbort?.abort();
+		// A launcher can die alone. Serialize the remaining cleanup before any restart.
+		this.runner.kill(child, 'SIGINT');
+		void this.enqueue(() => this.reap(child));
 
 		this.note(`server exited (${signal ?? code})`);
 		if (Date.now() - this.readySince > 5 * 60 * 1000) this.autoRestarts = 0;
@@ -346,7 +367,12 @@ export class QmdServer {
 	/** The embedding model loads on the first vector query (~3 s); pay that before the user searches. */
 	private async warmUp(): Promise<void> {
 		const body = { searches: [{ type: 'vec', query: 'warm up' }], limit: 1, rerank: false };
-		await this.request('POST', '/query', body, undefined, 120000).catch(() => undefined);
+		const controller = this.warmAbort = new AbortController();
+		try {
+			await this.request('POST', '/query', body, controller.signal, 120000).catch(() => undefined);
+		} finally {
+			if (this.warmAbort === controller) this.warmAbort = null;
+		}
 	}
 
 	/**
@@ -362,12 +388,21 @@ export class QmdServer {
 		port = this.port
 	): Promise<T> {
 		return new Promise<T>((resolve, reject) => {
+			if (!Number.isInteger(port) || port < 1 || port > 65535) {
+				return reject(new Error('The qmd server is not running.'));
+			}
 			const payload = body === undefined ? undefined : JSON.stringify(body);
 			const headers: Record<string, string | number> = payload
 				? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) }
 				: {};
 			const req = http.request({ host: 'localhost', port, path, method, headers, signal, timeout: timeoutMs }, (res) => {
 				const chunks: Buffer[] = [];
+				const incomplete = () => reject(new Error('The qmd server closed the connection before finishing the response.'));
+				res.once('error', reject);
+				res.once('aborted', incomplete);
+				res.once('close', () => {
+					if (!res.complete) incomplete();
+				});
 				res.on('data', (chunk: Buffer) => chunks.push(chunk));
 				res.on('end', () => {
 					const text = Buffer.concat(chunks).toString('utf8');
@@ -381,7 +416,11 @@ export class QmdServer {
 					}
 				});
 			});
-			req.on('timeout', () => req.destroy(new Error('qmd server timed out')));
+			// Socket timeouts cover inactivity. A slow stream also needs an absolute deadline.
+			const expire = () => req.destroy(new Error('The qmd server timed out. Check indexing progress and retry.'));
+			const deadline = window.setTimeout(expire, timeoutMs);
+			req.once('close', () => window.clearTimeout(deadline));
+			req.once('timeout', expire);
 			req.on('error', reject);
 			req.end(payload);
 		});

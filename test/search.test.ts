@@ -14,6 +14,7 @@ import {
 	DEFAULT_DEEP_TIMEOUT_MIN,
 	deepSearchStatus,
 	deepSearchTimeoutMs,
+	parseJsonArray,
 	proseToVecQuery,
 	QmdSearch,
 	SLOW_DEEP_SEARCH_MS,
@@ -39,8 +40,35 @@ describe("toVecQuery", () => {
 	it("removes negated terms and phrases", () => {
 		expect(toVecQuery('foo -bar -"baz qux" quux')).toBe("foo quux");
 	});
+	it.each([
+		['"-foo"', "foo"],
+		['"exit -1"', "exit 1"],
+		['foo "-bar" -omit', "foo bar"],
+		['"--flag" -"exact negation"', "flag"],
+	])("keeps quoted terms without sending vector negation for %s", (query, expected) => {
+		expect(toVecQuery(query)).toBe(expected);
+	});
 	it("removes quote marks", () => {
 		expect(toVecQuery('"exact phrase"')).toBe("exact phrase");
+	});
+});
+
+describe("qmd CLI JSON", () => {
+	it("ignores bracketed log messages around multiline results and brackets in strings", () => {
+		const rows = [{ file: "qmd://vault/A.md", snippet: 'foo ] " [bar]' }];
+		const text = JSON.stringify(rows, null, 2);
+		expect(parseJsonArray(text)).toEqual(rows);
+		expect(parseJsonArray(`[llama] warning\n${text}\n[done]`)).toEqual(rows);
+		expect(parseJsonArray("[]")).toEqual([]);
+		expect(parseJsonArray('[{"missing":"file"}]')).toEqual([]);
+	});
+
+	it("does not issue an empty REST query", async () => {
+		const request = vi.fn();
+		const search = new QmdSearch({} as App, {} as QmdRunner, { state: "ready", request } as unknown as QmdServer,
+			{ reloadIfChanged: () => false } as QmdConfig, {} as QmdModels, () => DEFAULT_SETTINGS, "/vault");
+		await expect(search.fast('"')).resolves.toEqual({ results: [], degraded: false });
+		expect(request).not.toHaveBeenCalled();
 	});
 });
 
@@ -163,7 +191,7 @@ describe("QmdSearch symlink resolution (BUG-05)", () => {
 			const fakeFile = new TFile();
 			fakeFile.path = "Notes/Maxwell.md";
 			const app = { vault: { getFileByPath: (p: string) => (p === "Notes/Maxwell.md" ? fakeFile : null) } } as unknown as App;
-			const search = new QmdSearch(app, runner, server, config, {} as QmdModels, () => DEFAULT_SETTINGS, realVault);
+			const search = new QmdSearch(app, runner, server, config, { withEmbedding: (_signal, work) => work() } as QmdModels, () => DEFAULT_SETTINGS, realVault);
 
 			const outcome = await search.fast("gauss");
 			expect(outcome.results).toHaveLength(1);
@@ -175,11 +203,52 @@ describe("QmdSearch symlink resolution (BUG-05)", () => {
 	});
 });
 
+describe("result paths and related refresh", () => {
+	function fixture() {
+		const rootOf = vi.fn(() => "/vault");
+		const config = { reloadIfChanged: () => false, rootOf } as unknown as QmdConfig;
+		const request = vi.fn(async () => ({ results: [
+			{ file: "qmd://vault/..ideas.md" }, { file: "qmd://vault/Cafe%CC%81.md" }, { file: "qmd://vault/../outside.md" },
+		] }));
+		const server = { state: "ready", request } as unknown as QmdServer;
+		const lookup = vi.fn((name: string) => name === "..ideas.md" || name === "Café.md" ? { path: name } : null);
+		const app = {
+			vault: { getFileByPath: lookup, cachedRead: async () => "body" },
+			metadataCache: { getFileCache: () => null },
+		} as unknown as App;
+		const models = { withEmbedding: (_signal, work) => work() } as QmdModels;
+		const search = new QmdSearch(app, {} as QmdRunner, server, config, models, () => DEFAULT_SETTINGS, "/vault");
+		return { rootOf, request, lookup, search };
+	}
+
+	it("resolves normalized filenames once per root and rejects parent segments", async () => {
+		const { search, lookup, rootOf } = fixture();
+		const { results } = await search.fast("notes");
+		expect(results.map((r) => r.file?.path)).toEqual(["..ideas.md", "Café.md", undefined]);
+		expect(results[1].path).toBe("Café.md");
+		expect(lookup).not.toHaveBeenCalledWith("../outside.md");
+		expect(rootOf).toHaveBeenCalledOnce();
+	});
+
+	it("bypasses the related cache only for an explicit refresh", async () => {
+		const { request, search } = fixture();
+		const note = { path: "N.md", basename: "N", stat: { mtime: 0 } } as TFile;
+		await search.related(note);
+		await search.related(note);
+		expect(request).toHaveBeenCalledOnce();
+		await search.related(note, undefined, true);
+		expect(request).toHaveBeenCalledTimes(2);
+	});
+});
+
 describe("isManagedQmdServerCommand (BUG-06)", () => {
 	it("matches qmd mcp --http commands with the recorded port only", () => {
 		expect(isManagedQmdServerCommand("node /Users/me/.nvm/bin/qmd mcp --http --port 8421", 8421)).toBe(true);
 		expect(isManagedQmdServerCommand("qmd mcp --http --port=8422", 8422)).toBe(true);
 		expect(isManagedQmdServerCommand("qmd mcp --http --port 8421", 8422)).toBe(false);
+		expect(isManagedQmdServerCommand('"C:\\Program Files\\node.exe" "C:\\QMD Path\\qmd.js" mcp --http --port 8421', 8421)).toBe(true);
+		expect(isManagedQmdServerCommand("node /qmd/other.js mcp --http --port 8421", 8421)).toBe(false);
+		expect(isManagedQmdServerCommand("qmd mcp --http --port 8421 --daemon", 8421)).toBe(false);
 		expect(isManagedQmdServerCommand("node server.js --port 8421", 8421)).toBe(false);
 	});
 });

@@ -258,6 +258,19 @@ describe("seedMissingEtags", () => {
 		expect(fs.existsSync(path.join(dir, `${rerank.file}.etag`))).toBe(false);
 	});
 
+	it("does not write a late sidecar after unload or replace a concurrent write", async () => {
+		fs.writeFileSync(path.join(dir, `hf_tobil_${QUERY_FILE}`), "GGUF");
+		const sidecar = path.join(dir, `${QUERY_FILE}.etag`);
+		const getEtag = async () => "remote";
+		await expect(seedMissingEtags(dir, [query], getEtag, () => true)).resolves.toEqual([]);
+		expect(fs.existsSync(sidecar)).toBe(false);
+		await expect(seedMissingEtags(dir, [query], async () => {
+			fs.writeFileSync(sidecar, "local");
+			return "remote";
+		})).resolves.toEqual([]);
+		expect(fs.readFileSync(sidecar, "utf8")).toBe("local");
+	});
+
 	it("skips writing when no ETag is returned or the cache folder does not exist", async () => {
 		fs.writeFileSync(path.join(dir, `hf_tobil_${QUERY_FILE}`), "GGUF");
 		await expect(seedMissingEtags(dir, [query], async () => null)).resolves.toEqual([]);

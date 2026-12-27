@@ -17,22 +17,31 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24
           cache: npm
       - run: npm ci
 
-      - name: Tag must match manifest.json version
+      - name: Check release versions
         if: startsWith(github.ref, 'refs/tags/')
         run: |
-          v=$(node -p "require('./manifest.json').version")
-          [ "$v" = "${GITHUB_REF_NAME}" ] || { echo "tag ${GITHUB_REF_NAME} != manifest ${v}"; exit 1; }
+          node -e '
+            const { version, minAppVersion } = require("./manifest.json");
+            if (version !== process.env.GITHUB_REF_NAME ||
+                version !== require("./package.json").version ||
+                require("./versions.json")[version] !== minAppVersion) {
+              throw new Error("Release tag and version files must agree");
+            }
+          '
 
-      - run: npm run lint
+      - run: npm run lint -- --max-warnings 0
+      - run: npm run lint:review
       - run: npm test
       - run: npm run build
+      - run: npm run check:mobile
 
       - name: Attest build provenance
-        uses: actions/attest-build-provenance@v2
+        if: ${{ !github.event.repository.private }}
+        uses: actions/attest@v4
         with:
           subject-path: |
             main.js

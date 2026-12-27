@@ -31,6 +31,9 @@ export class SearchPane {
 	private ticker: number | null = null;
 	private degraded = false;
 	private offServer: () => void;
+	private suggest: FolderSuggest;
+	private cancelBtn: HTMLButtonElement;
+	private destroyed = false;
 
 	constructor(private plugin: QmdPlugin, containerEl: HTMLElement, private opts: SearchPaneOptions) {
 		const root = containerEl.createDiv({ cls: 'qmd-pane' });
@@ -39,34 +42,42 @@ export class SearchPane {
 		this.inputEl = inputRow.createEl('input', {
 			type: 'text',
 			cls: 'qmd-query',
-			attr: { placeholder: 'Search notes…', spellcheck: 'false' },
+			attr: { 'aria-label': 'Search notes', placeholder: 'Search notes…', spellcheck: 'false' },
 		});
-		const deepBtn = inputRow.createDiv({ cls: 'clickable-icon qmd-deep-btn' });
+		const deepBtn = inputRow.createEl('button', { cls: 'clickable-icon qmd-deep-btn', attr: { 'aria-label': 'Deep search' } });
 		setIcon(deepBtn, 'sparkles');
 		setTooltip(deepBtn, 'Deep search: expand the query with the LLM (slow). Shift+Enter');
 		deepBtn.onclick = () => void this.run('deep');
+		this.cancelBtn = inputRow.createEl('button', { text: 'Cancel', attr: { 'aria-label': 'Cancel deep search' } });
+		this.cancelBtn.toggle(false);
+		this.cancelBtn.onclick = () => {
+			this.cancel();
+			this.setStatus('Deep search canceled.');
+			this.inputEl.focus();
+		};
 
 		const filterRow = root.createDiv({ cls: 'qmd-filter-row' });
 		setIcon(filterRow.createSpan({ cls: 'qmd-filter-icon' }), 'folder');
 		this.folderEl = filterRow.createEl('input', {
 			type: 'text',
 			cls: 'qmd-folder',
-			attr: { placeholder: 'All folders', spellcheck: 'false' },
+			attr: { 'aria-label': 'Filter by folder', placeholder: 'All folders', spellcheck: 'false' },
 		});
-		const clearBtn = filterRow.createDiv({ cls: 'clickable-icon qmd-folder-clear' });
+		const clearBtn = filterRow.createEl('button', { cls: 'clickable-icon qmd-folder-clear', attr: { 'aria-label': 'Clear folder filter' } });
 		setIcon(clearBtn, 'x');
 		setTooltip(clearBtn, 'Clear folder filter');
 		clearBtn.onclick = () => {
 			this.folderEl.value = '';
 			void this.run('fast');
 		};
-		this.statusEl = filterRow.createSpan({ cls: 'qmd-status-text' });
+		this.statusEl = filterRow.createSpan({ cls: 'qmd-status-text', attr: { role: 'status' } });
 
 		this.historyEl = root.createDiv({ cls: 'qmd-history' });
 		this.list = new ResultList(
 			{
 				app: plugin.app,
 				component: opts.component,
+				excerpts: plugin.excerpts,
 				hoverParent: opts.hoverParent,
 				hoverDelay: () => plugin.settings.hoverDelayMs,
 				onOpen: () => {
@@ -79,14 +90,14 @@ export class SearchPane {
 			opts.autoSelect
 		);
 
-		new FolderSuggest(plugin.app, this.folderEl, () => void this.run('fast'));
+		this.suggest = new FolderSuggest(plugin.app, this.folderEl, () => void this.run('fast'));
 		this.folderEl.onchange = () => void this.run('fast');
 		this.inputEl.oninput = () => this.schedule();
 		this.inputEl.onkeydown = (evt) => this.onKey(evt);
 
 		// A search answered with keywords only (server still starting) reruns once it is up.
 		this.offServer = plugin.server.onChange(() => {
-			if (this.degraded && plugin.server.state === 'ready') void this.run('fast');
+			if (!this.destroyed && this.degraded && plugin.server.state === 'ready') void this.run('fast');
 		});
 		this.showHistory();
 	}
@@ -106,20 +117,31 @@ export class SearchPane {
 	}
 
 	destroy(): void {
-		this.abort?.abort();
-		this.stopTimers();
+		if (this.destroyed) return;
+		this.destroyed = true;
+		this.cancel();
+		this.suggest.close();
 		this.offServer();
 	}
 
+	private cancel(): void {
+		this.abort?.abort();
+		this.abort = null;
+		this.degraded = false;
+		this.cancelBtn.toggle(false);
+		this.stopTimers();
+	}
+
 	private stopTimers(): void {
-		if (this.timer !== null) window.clearTimeout(this.timer);
-		if (this.ticker !== null) window.clearInterval(this.ticker);
+		if (this.timer !== null) this.inputEl.win.clearTimeout(this.timer);
+		if (this.ticker !== null) this.inputEl.win.clearInterval(this.ticker);
 		this.timer = this.ticker = null;
 	}
 
 	private schedule(): void {
-		if (this.timer !== null) window.clearTimeout(this.timer);
-		this.timer = window.setTimeout(() => void this.run('fast'), this.opts.debounceMs);
+		if (this.destroyed) return;
+		this.cancel();
+		this.timer = this.inputEl.win.setTimeout(() => void this.run('fast'), this.opts.debounceMs);
 	}
 
 	private onKey(evt: KeyboardEvent): void {
@@ -163,7 +185,7 @@ export class SearchPane {
 		if (history.length === 0) return;
 		this.historyEl.createDiv({ cls: 'qmd-history-label', text: 'Recent searches' });
 		for (const query of history) {
-			const item = this.historyEl.createDiv({ cls: 'qmd-history-item', text: query });
+			const item = this.historyEl.createEl('button', { cls: 'qmd-history-item', text: query });
 			item.onclick = () => {
 				this.setQuery(query, this.folder);
 				this.inputEl.focus();
@@ -172,8 +194,8 @@ export class SearchPane {
 	}
 
 	async run(kind: 'fast' | 'deep'): Promise<void> {
-		this.abort?.abort();
-		this.stopTimers();
+		if (this.destroyed) return;
+		this.cancel();
 		const query = this.query;
 		if (!query) {
 			this.abort = null;
@@ -187,6 +209,7 @@ export class SearchPane {
 		const elapsed = () => ((Date.now() - started) / 1000).toFixed(1);
 
 		if (kind === 'deep') {
+			this.cancelBtn.toggle(true);
 			this.plugin.remember(query);
 			// The first deep search downloads the query model; say so instead of a bare timer.
 			const { models } = this.plugin;
@@ -201,7 +224,7 @@ export class SearchPane {
 				this.setStatus(deepSearchStatus(progress, now - started, waitingMs), 'is-busy');
 			};
 			tick();
-			this.ticker = window.setInterval(tick, 1000);
+			this.ticker = this.inputEl.win.setInterval(tick, 1000);
 		} else {
 			this.setStatus('Searching…', 'is-busy');
 		}
@@ -213,7 +236,7 @@ export class SearchPane {
 					? await this.plugin.search.deep(query, options)
 					: await this.plugin.search.fast(query, options);
 			if (abort.signal.aborted) return;
-			await this.list.set(outcome.results);
+			await this.list.set(outcome.results, undefined, abort.signal);
 			if (this.abort !== abort) return;
 
 			this.degraded = outcome.degraded;
@@ -226,8 +249,9 @@ export class SearchPane {
 			if (abort.signal.aborted || isAbort(e)) return;
 			this.setStatus(e instanceof Error ? e.message : String(e), 'is-error');
 		} finally {
-			if (this.abort === abort && this.ticker !== null) {
-				window.clearInterval(this.ticker);
+			if (this.abort === abort) {
+				this.cancelBtn.toggle(false);
+				if (this.ticker !== null) this.inputEl.win.clearInterval(this.ticker);
 				this.ticker = null;
 			}
 		}

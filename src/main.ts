@@ -6,13 +6,13 @@ import { QmdRunner } from './qmd/runner';
 import { QmdSearch } from './qmd/search';
 import { QmdServer, type ManagedServerRecord } from './qmd/server';
 import { QmdSettingTab } from './settings';
-import { DEFAULT_SETTINGS, QmdSettings } from './types';
+import { HISTORY_SIZE, QmdSettings, readSettings } from './types';
 import { QmdRelatedView, VIEW_TYPE_RELATED } from './ui/related-view';
 import { HOVER_SOURCE } from './ui/result-list';
+import { ExcerptCache } from './ui/snippet';
 import { QmdSearchModal } from './ui/search-modal';
 import { QmdSearchView, VIEW_TYPE_SEARCH } from './ui/search-view';
 
-const HISTORY_SIZE = 20;
 const SERVER_STORAGE_KEY = 'qmd-vault-search-server';
 
 function isServerRecord(value: unknown): value is ManagedServerRecord {
@@ -22,7 +22,9 @@ function isServerRecord(value: unknown): value is ManagedServerRecord {
 }
 
 export default class QmdPlugin extends Plugin {
-	settings: QmdSettings = DEFAULT_SETTINGS;
+	readonly excerpts = new ExcerptCache();
+	settings: QmdSettings = readSettings(null);
+	private saving = Promise.resolve();
 	vaultPath = '';
 	runner!: QmdRunner;
 	config!: QmdConfig;
@@ -34,6 +36,8 @@ export default class QmdPlugin extends Plugin {
 	private statusDot: HTMLElement | null = null;
 	private statusEl: HTMLElement | null = null;
 	private unloaded = false;
+	private configCheck: AbortController | null = null;
+	private closing: Promise<void> | null = null;
 	private reconfigure = debounce(() => void this.applyConfig(), 1000, true);
 	// Several folders changed in a row make one `qmd update`.
 	private reindex = debounce(() => void this.applyExclusions(), 2000, true);
@@ -54,10 +58,10 @@ export default class QmdPlugin extends Plugin {
 				return isServerRecord(raw) ? raw : null;
 			},
 			save: (record) => this.app.saveLocalStorage(SERVER_STORAGE_KEY, record),
-		});
+		}, () => this.models.canWarmUp());
 		this.models = new QmdModels(this.runner, () => this.config.models, getSettings);
 		this.search = new QmdSearch(this.app, this.runner, this.server, this.config, this.models, getSettings, this.vaultPath);
-		this.indexer = new QmdIndexer(this.runner, this.server, this.search, getSettings, () => this.saveSettings());
+		this.indexer = new QmdIndexer(this.runner, this.server, this.search, getSettings, () => this.saveSettings(), this.models);
 
 		this.registerView(VIEW_TYPE_SEARCH, (leaf) => new QmdSearchView(leaf, this));
 		this.registerView(VIEW_TYPE_RELATED, (leaf) => new QmdRelatedView(leaf, this));
@@ -150,7 +154,7 @@ export default class QmdPlugin extends Plugin {
 		this.register(this.indexer.onChange(() => this.refreshStatus()));
 		this.refreshStatus();
 
-		this.registerEvent(this.app.workspace.on('quit', () => void this.server.dispose()));
+		this.registerEvent(this.app.workspace.on('quit', (tasks) => tasks.add(() => this.shutdown())));
 		this.app.workspace.onLayoutReady(() => {
 			if (this.unloaded) return;
 			// `create` also fires for every existing file while the vault loads.
@@ -160,14 +164,21 @@ export default class QmdPlugin extends Plugin {
 	}
 
 	onunload(): void {
+		void this.shutdown();
+	}
+
+	private shutdown(): Promise<void> {
+		if (this.closing) return this.closing;
 		this.unloaded = true;
+		this.configCheck?.abort();
 		this.reconfigure.cancel();
 		this.reindex.cancel();
-		if (!this.server) return; // disabled while onload() was still reading the settings
+		this.excerpts.dispose();
+		if (!this.server) return Promise.resolve(); // disabled while onload() was still reading the settings
 		this.indexer.abort();
 		this.models.stop();
-		void this.server.dispose();
-		this.runner.dispose();
+		this.closing = Promise.all([this.server.dispose(), this.runner.dispose()]).then(() => undefined);
+		return this.closing;
 	}
 
 	private async start(): Promise<void> {
@@ -181,22 +192,39 @@ export default class QmdPlugin extends Plugin {
 
 	/** The index location, binary or server settings changed: check again and restart the server. */
 	private async applyConfig(): Promise<void> {
+		if (this.unloaded) return;
+		this.configCheck?.abort();
+		const check = this.configCheck = new AbortController();
 		this.runner.resetBinary();
 		this.search.invalidate();
 		await this.server.stop();
-		await this.runner.verify();
+		if (check.signal.aborted) return;
+		await this.checkIndex(check.signal);
+		if (!check.signal.aborted) await this.server.start();
+	}
+
+	async checkIndex(signal?: AbortSignal) {
+		if (this.unloaded || signal?.aborted) return null;
+		const status = await this.runner.verify(signal);
+		if (this.unloaded || signal?.aborted) return null;
+		if (!this.runner.problem) this.indexer.clearError();
 		this.refreshStatus();
-		await this.server.start();
+		return status;
 	}
 
 	async loadSettings(): Promise<void> {
-		const saved = (await this.loadData()) as Partial<QmdSettings> | null;
-		this.settings = { ...DEFAULT_SETTINGS, ...saved };
+		this.settings = readSettings(await this.loadData());
 	}
 
 	async saveSettings(reconfigure = false): Promise<void> {
-		await this.saveData(this.settings);
-		if (reconfigure) this.reconfigure();
+		if (reconfigure) this.configCheck?.abort();
+		const snapshot = readSettings(this.settings);
+		this.saving = this.saving.then(() => this.saveData(snapshot)).catch((error: unknown) => {
+			console.error('[qmd-vault-search] Could not save preferences.', error);
+			if (!this.unloaded) new Notice('Could not save search preferences.');
+		});
+		await this.saving;
+		if (reconfigure && !this.unloaded) this.reconfigure();
 	}
 
 	/** Put a query at the top of the recent-searches list. */
@@ -210,7 +238,7 @@ export default class QmdPlugin extends Plugin {
 	async openSearchView(query?: string): Promise<void> {
 		const leaf = await this.app.workspace.ensureSideLeaf(VIEW_TYPE_SEARCH, 'right', { active: true, reveal: true });
 		if (!(leaf.view instanceof QmdSearchView)) return;
-		if (query) leaf.view.pane?.setQuery(query);
+		if (query && leaf.view.pane) leaf.view.pane.setQuery(query, leaf.view.pane.folder);
 		leaf.view.focusInput();
 	}
 
@@ -240,6 +268,7 @@ export default class QmdPlugin extends Plugin {
 
 	private async applyExclusions(): Promise<void> {
 		await this.indexer.rerun();
+		if (this.unloaded) return;
 		const removed = this.indexer.takeRemoved();
 		if (this.indexer.state === 'error') new Notice(`Index refresh failed: ${this.indexer.message}`, 10000);
 		else if (removed > 0) {
@@ -251,22 +280,21 @@ export default class QmdPlugin extends Plugin {
 	async updateIndex(): Promise<void> {
 		// The user may have fixed the problem outside Obsidian (installed qmd, added a collection).
 		if (this.runner.problem) {
-			await this.runner.verify();
-			if (!this.runner.problem) this.indexer.clearError();
-			this.refreshStatus();
+			await this.checkIndex();
+			if (this.unloaded) return;
 			if (!this.runner.problem) void this.server.start();
 		}
 		await this.indexer.run();
+		if (this.unloaded) return;
 		this.search.invalidate();
 		const failed = this.indexer.state === 'error';
 		new Notice(`Index ${failed ? 'refresh failed: ' : 'refreshed: '}${this.indexer.message}`, failed ? 10000 : 4000);
 	}
 
 	async restartServer(): Promise<void> {
-		await this.runner.verify();
+		await this.checkIndex();
+		if (this.unloaded) return;
 		this.search.invalidate();
-		if (!this.runner.problem) this.indexer.clearError();
-		this.refreshStatus();
 		await this.server.restart();
 	}
 

@@ -11,9 +11,10 @@ import {
 	renderMath,
 	TFile,
 } from 'obsidian';
+import { headingParts } from './heading';
 import { QmdResult } from '../types';
 import { insertIntoEditor, linkTo, openAtMatch } from '../utils';
-import { buildExcerpt, cachedExcerpt, Excerpt, renderExcerpt } from './snippet';
+import { buildExcerpt, Excerpt, ExcerptCache } from './snippet';
 
 export const HOVER_SOURCE = 'qmd-vault-search';
 
@@ -21,6 +22,7 @@ export interface ResultListHost {
 	app: App;
 	/** Owns the rendered markdown; unloaded with the surface. */
 	component: Component;
+	excerpts: ExcerptCache;
 	/** Set for sidebar views to enable hover page preview. */
 	hoverParent?: HoverParent;
 	/** Milliseconds to wait before the hover preview opens. */
@@ -50,7 +52,11 @@ export class ResultList {
 
 	constructor(private host: ResultListHost, readonly el: HTMLElement, private autoSelect = false) {
 		el.addClass('qmd-results');
-		host.component.register(() => this.cancelHover());
+		host.component.register(() => {
+			this.generation++;
+			this.cancelHover();
+			this.excerpts.clear();
+		});
 	}
 
 	get size(): number {
@@ -58,18 +64,18 @@ export class ResultList {
 	}
 
 	/** Replace the rows. The old rows stay on screen until the new ones are ready. */
-	async set(results: QmdResult[], emptyText = 'No matching notes.'): Promise<void> {
+	async set(results: QmdResult[], emptyText = 'No matching notes.', signal?: AbortSignal): Promise<void> {
 		const generation = ++this.generation;
 		const { app } = this.host;
 		const excerpts = await Promise.all(results.map((r) => buildExcerpt(app, r).catch(() => null)));
-		if (generation !== this.generation) return;
+		if (generation !== this.generation || signal?.aborted) return;
 
 		this.cancelHover();
 		this.results = results;
 		this.excerpts = new Map();
 		this.rows = [];
 		this.index = -1;
-		const fragment = createFragment();
+		const fragment = this.el.doc.createDocumentFragment();
 		const pending: { result: QmdResult; excerpt: Excerpt; snippetEl: HTMLElement }[] = [];
 
 		results.forEach((result, i) => {
@@ -77,9 +83,9 @@ export class ResultList {
 			if (excerpt) this.excerpts.set(result, excerpt);
 			const row = fragment.createDiv({ cls: 'qmd-row' });
 			this.rows.push(row);
-			const snippetEl = this.fillRow(row, result, excerpt);
+			const snippetEl = this.fillRow(row, result, excerpt, i);
 			if (result.file && excerpt && snippetEl) {
-				const ready = cachedExcerpt(result.file, excerpt);
+				const ready = this.host.excerpts.get(result.file, excerpt, snippetEl.doc);
 				if (ready) snippetEl.replaceChildren(...Array.from(ready.childNodes));
 				else pending.push({ result, excerpt, snippetEl });
 			}
@@ -102,9 +108,9 @@ export class ResultList {
 		for (const { result, excerpt, snippetEl } of pending) {
 			if (generation !== this.generation || !result.file) return;
 			try {
-				const node = await renderExcerpt(this.host.app, result.file, excerpt, this.host.component);
+				const node = await this.host.excerpts.render(this.host.app, result.file, excerpt, snippetEl.doc);
 				if (generation !== this.generation) return;
-				snippetEl.replaceChildren(...Array.from(node.childNodes));
+				if (node && snippetEl.isConnected) snippetEl.replaceChildren(...Array.from(node.childNodes));
 			} catch (e) {
 				console.warn('[qmd-vault-search] could not render excerpt:', e);
 			}
@@ -116,13 +122,14 @@ export class ResultList {
 		this.generation++;
 		this.cancelHover();
 		this.results = [];
+		this.excerpts.clear();
 		this.rows = [];
 		this.index = -1;
 		this.el.empty();
 		if (text) this.el.createDiv({ cls: 'qmd-empty', text });
 	}
 
-	private fillRow(row: HTMLElement, result: QmdResult, excerpt: Excerpt | null): HTMLElement | null {
+	private fillRow(row: HTMLElement, result: QmdResult, excerpt: Excerpt | null, index: number): HTMLElement | null {
 		const file = result.file;
 		const name = result.path.split('/').pop() ?? result.path;
 		row.createDiv({ cls: 'qmd-row-title', text: name.replace(/\.md$/i, '') });
@@ -130,7 +137,7 @@ export class ResultList {
 		if (!file) {
 			row.addClass('is-stale');
 			const info = row.createDiv({ cls: 'qmd-row-path', text: 'Not in the vault any more. ' });
-			const update = info.createEl('a', { text: 'Update index' });
+			const update = info.createEl('button', { text: 'Update index' });
 			update.onclick = (evt) => {
 				evt.stopPropagation();
 				this.host.onUpdateIndex();
@@ -147,6 +154,14 @@ export class ResultList {
 		const snippetEl = row.createDiv({ cls: 'qmd-row-snippet markdown-rendered' });
 		snippetEl.setText((excerpt?.markdown ?? result.snippet).trim());
 
+		row.setAttribute('role', 'button');
+		row.tabIndex = 0;
+		row.setAttribute('aria-label', `Open ${file.path}`);
+		row.onkeydown = (evt) => {
+			if (evt.target !== row || (evt.key !== 'Enter' && evt.key !== ' ')) return;
+			evt.preventDefault();
+			void this.open(result, Keymap.isModEvent(evt));
+		};
 		row.onclick = (evt) => void this.open(result, Keymap.isModEvent(evt));
 		row.onauxclick = (evt) => {
 			if (evt.button === 1) void this.open(result, 'tab');
@@ -170,7 +185,7 @@ export class ResultList {
 			});
 		};
 		row.onmousemove = (evt) => {
-			if (this.autoSelect) this.select(this.rows.indexOf(row), false);
+			if (this.autoSelect) this.select(index, false);
 			lastEvent = evt;
 			if (this.hoverTimer !== null && Keymap.isModEvent(evt)) preview(evt);
 		};
@@ -183,7 +198,7 @@ export class ResultList {
 					preview(evt);
 					return;
 				}
-				this.hoverTimer = window.setTimeout(() => {
+				this.hoverTimer = this.el.win.setTimeout(() => {
 					this.hoverTimer = null;
 					if (lastEvent && row.isConnected) preview(lastEvent);
 				}, delay);
@@ -206,22 +221,25 @@ export class ResultList {
 	}
 
 	private cancelHover(): void {
-		if (this.hoverTimer !== null) window.clearTimeout(this.hoverTimer);
+		if (this.hoverTimer !== null) this.el.win.clearTimeout(this.hoverTimer);
 		this.hoverTimer = null;
 	}
 
 	/** Headings such as "Continuity of $f(x)$" would otherwise show raw LaTeX. */
 	private async typesetHeading(el: HTMLElement, heading: string): Promise<void> {
 		try {
+			const parts = headingParts(heading);
+			if (!parts.some((part) => part.math)) return;
 			await loadMathJax();
+			if (!el.isConnected) return;
 			el.setText('§ ');
-			heading.split(/\$([^$]+)\$/).forEach((part, i) => {
-				if (i % 2) el.append(renderMath(part, false));
-				else el.appendText(part);
-			});
+			for (const part of parts) {
+				if (part.math) el.append(renderMath(part.text, false));
+				else el.appendText(part.text);
+			}
 			await finishRenderMath();
 		} catch {
-			el.setText(`§ ${heading}`);
+			if (el.isConnected) el.setText(`§ ${heading}`);
 		}
 	}
 
@@ -236,10 +254,7 @@ export class ResultList {
 		);
 		menu.addSeparator();
 		menu.addItem((item) =>
-			item.setTitle('Copy link').setIcon('link').onClick(() => {
-				void navigator.clipboard.writeText(linkTo(app, file));
-				new Notice('Link copied');
-			})
+			item.setTitle('Copy link').setIcon('link').onClick(() => this.copy(linkTo(app, file), 'Link copied'))
 		);
 		menu.addItem((item) =>
 			item.setTitle('Insert link into note').setIcon('text-cursor-input').onClick(() => this.insertLink(result))
@@ -257,7 +272,11 @@ export class ResultList {
 		const excerpt = this.excerpts.get(result);
 		const matchLine = excerpt?.matchLine ?? Math.max(0, result.line - 1);
 		this.host.onOpen?.(result);
-		await openAtMatch(this.host.app, result.file, matchLine, excerpt?.endLine ?? matchLine, pane);
+		try {
+			await openAtMatch(this.host.app, result.file, matchLine, excerpt?.endLine ?? matchLine, pane);
+		} catch (error) {
+			new Notice(`Could not open the note. ${error instanceof Error ? error.message : String(error)}`);
+		}
 	}
 
 	insertLink(result: QmdResult): void {
@@ -265,8 +284,16 @@ export class ResultList {
 		const link = linkTo(this.host.app, result.file);
 		this.host.onOpen?.(result);
 		if (!insertIntoEditor(this.host.app, link)) {
-			void navigator.clipboard.writeText(link);
-			new Notice('No note is open to insert into. Link copied instead.');
+			void this.copy(link, 'No editable note is open. Link copied.');
+		}
+	}
+
+	private async copy(link: string, message: string): Promise<void> {
+		try {
+			await this.el.win.navigator.clipboard.writeText(link);
+			new Notice(message);
+		} catch {
+			new Notice('Could not copy the link. Check clipboard access.');
 		}
 	}
 

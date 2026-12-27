@@ -58,10 +58,10 @@ These were established by testing against qmd 2.8.3 and Obsidian 1.13.7 (Flatpak
 - It fuses the top 20 keyword and top 20 vector hits, so it returns at most 40 results. Keyword lists are always ranked first and weighted double; the order of `searches` has no effect.
 - The server logs every request; its pipes must be drained or it eventually blocks.
 - The plugin never adopts a server it did not start. A busy port means "try the next one".
-- After the launcher exits, the real server still needs a moment to close; `stop()` waits until the port is free.
+- After the launcher exits the actual server may still be flushing SQLite. Allow 5.5 seconds for the process group and pipes to close, including the upstream five-second drain. Windows uses the managed PID and `taskkill /T`.
 - `QmdServer` runs its operations one at a time in a queue. Only the SIGINT skips the queue: `interrupt()` sends it at once, so it also goes out on unload and quit. `doStop()`, `doStart()` and a `whileStopped()` job must never await a public method of the server, or the queue waits for itself.
 - `wanted` is what was last asked for; `generation` cancels starts that something newer has overtaken. After every `await` in a launch, compare the generation. A child that was still being spawned during a `stop()` has to be stopped by the launch itself. When the launcher dies alone, `onExit()` kills the rest of its group.
-- Unload is final. `QmdServer.dispose()`, `QmdIndexer.abort()` and `QmdRunner.dispose()` cannot be undone, and only `onunload` calls the last two. Code that waits for a `spawn()` must check afterwards whether it was stopped meanwhile.
+- Unload is final. `QmdServer.dispose()`, `QmdIndexer.abort()` and `QmdRunner.dispose()` cannot be undone, and both the workspace quit task and `onunload` call the same shutdown routine. Code that waits for a `spawn()` must check afterwards whether it was stopped meanwhile.
 
 **Results and queries**
 - REST returns `file: "qmd://<collection>/<url-encoded path>"`; the CLI returns it unencoded. Do not use `--full-path` (it emits `./`-relative paths when cwd is the vault). Stored paths are verbatim relative to the collection root; a relative collection `path` resolves against the folder containing `.qmd`.
@@ -78,7 +78,7 @@ These were established by testing against qmd 2.8.3 and Obsidian 1.13.7 (Flatpak
 - qmd downloads its models on first use into `$XDG_CACHE_HOME/qmd/models` or `~/.cache/qmd/models`. Inside Flatpak qmd runs on the host, so the sandbox's `XDG_CACHE_HOME` (under `~/.var/app`) and its `QMD_*_MODEL` variables do not apply; the sandbox reads `~/.cache` through `filesystems=home`.
 - Defaults (`dist/llm.js`): query expansion `qmd-query-expansion-1.7B-q4_k_m.gguf` (1.28 GB), reranker `qwen3-reranker-0.6b-q8_0.gguf` (639 MB), embedding `embeddinggemma-300M-Q8_0.gguf` (334 MB). `index.yml` `models.generate|rerank|embed` or `QMD_GENERATE_MODEL` etc. override them.
 - The cached file is `hf_<user>_<file>`, next to a `<file>.etag` sidecar. During a download ipull writes `hf_<user>_<file>.ipull`, sized to the total from the start and written at offsets, so its `size` says nothing: progress is its allocated blocks.
-- `qmd query` prints no download progress. The plugin does not time it out while a required model is missing and its partial file keeps growing, and a deep search closed mid-download keeps running (released: still under the timeout, so stopped when its download stalls, and killed on unload). Only one download runs at a time.
+- `qmd query` prints no download progress. The plugin does not time it out while a required model is missing and its partial file keeps growing, and a deep search closed mid-download keeps running (checked every five seconds for completion or stalled progress even with no timeout, and stopped on unload). Only one download runs at a time.
 - `qmd pull` always fetches all three models. When the Hugging Face HEAD request fails (offline), it deletes the cached copy before downloading again. So it runs only from the settings button, never on its own.
 
 **Excluded folders**
@@ -106,10 +106,10 @@ These were established by testing against qmd 2.8.3 and Obsidian 1.13.7 (Flatpak
 ## 4. Workflow
 
 - `npm run build` — type-check (`tsc --noEmit`) and bundle.
-- `npm run lint`, `npm test` — eslint with `eslint-plugin-obsidianmd` recommended, the rule set the community-plugin review runs (keep it at 0 errors and 0 warnings; no `eslint-disable` comments, the review rejects them); vitest for the query/snippet helpers and the process lifecycle (`obsidian` is stubbed in `test/obsidian-stub.ts`, qmd processes in `test/fake-qmd.ts`; tests never start the real qmd or use port 8421).
+- `npm run lint`, `npm test` — eslint with `eslint-plugin-obsidianmd` recommended, the rule set the community-plugin review runs (keep it at 0 errors and 0 warnings; no `eslint-disable` comments, the review rejects them); vitest for the query/snippet helpers and the process lifecycle (`obsidian` is stubbed in `test/obsidian-stub.ts`, qmd processes in `test/fake-qmd.ts` and a real short-lived POSIX stand-in in `test/live-process.test.ts`. Tests never start the real qmd or use port 8421).
 - `npm run deploy` — build and copy into the vault (`QMD_PLUGIN_DIR` sets the target).
 - Reload in the running app: `obsidian plugin:reload id=qmd-vault-search`. Inspect with `obsidian eval code="app.plugins.plugins['qmd-vault-search']…"`, `obsidian dev:errors`, `obsidian dev:screenshot path=<file under $HOME>` (the sandbox has its own `/tmp`).
-- After any change to process handling, check that exactly one `qmd.js mcp --http` process exists after a reload, a restart and a disable.
+- After changing process handling, verify one managed server after reload and restart, and zero after disable. Run the real QMD and Flatpak checks in `PLAN.md` before a release.
 
 ## 5. Releasing and the community directory
 

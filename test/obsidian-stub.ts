@@ -1,5 +1,6 @@
 // Runtime stand-in for the `obsidian` module, so pure helpers can be unit-tested.
 export class TFile {}
+export class MarkdownView {}
 export class Plugin {}
 export class Notice {}
 // Base classes of the UI, so main.ts can be imported.
